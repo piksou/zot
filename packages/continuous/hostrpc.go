@@ -35,6 +35,7 @@ import (
 //	conversation.watch   {id, after}                   -> streams event {type:"commit", id, commit} until cancelled
 //	conversation.submit  {id, content, request_id, when_busy} -> Submission
 //	conversation.configure {id, expected_revision, config}   -> Conversation
+//	conversation.rename  {id, expected_revision, title} -> Conversation
 //	conversation.abort   {id}                          -> Run
 //	conversation.compact {id, instructions, keep}      -> Conversation
 //	conversation.reset   {id, handoff}                 -> Conversation
@@ -74,7 +75,7 @@ func (r Role) allows(method string) bool {
 	switch method {
 	case "hello", "runtime.status", "model.list", "conversation.list", "conversation.snapshot", "conversation.watch", "submission.get", "submission.wait", "usage.get", "recovery.preview", "watch.cancel", "approval.get", "approval.list", "task.get", "task.list", "task.view", "document.read", "budget.get", "conversation.search", "memo.get", "prompt.records", "prompt.section", "partial.get", "outbox.list":
 		return true
-	case "conversation.create", "conversation.submit", "conversation.configure", "conversation.compact", "conversation.reset", "conversation.fork", "document.write", "memo.set":
+	case "conversation.create", "conversation.submit", "conversation.configure", "conversation.rename", "conversation.compact", "conversation.reset", "conversation.fork", "document.write", "memo.set":
 		return r == RoleSubmit || r == RoleApprove || r == RoleAdmin
 	case "approval.decide":
 		return r == RoleApprove || r == RoleAdmin
@@ -101,6 +102,9 @@ type HostServer struct {
 	// ValidateConfig checks inference selections before configuration is stored.
 	// Nil leaves validation to the engine at execution time.
 	ValidateConfig func(context.Context, AgentConfig) error
+	// ValidateConfigChange checks the proposed config against the persisted
+	// config at the requested revision. It takes precedence over ValidateConfig.
+	ValidateConfigChange func(context.Context, AgentConfig, AgentConfig) error
 	// MaxWatches bounds concurrent watches per connection. Zero means 16.
 	MaxWatches int
 	// MaxQueue bounds unclaimed submissions per conversation admitted through
@@ -442,7 +446,8 @@ func (c *hostConn) dispatch(ctx context.Context, req hostRequest) (any, error) {
 			// Mode is commits (default) for raw commits, view for
 			// operation-level changes of the conversation view, or events
 			// for committed agent events after a fresh snapshot.
-			Mode string `json:"mode"`
+			Mode         string `json:"mode"`
+			LivePartials bool   `json:"live_partials"`
 		}
 		if err := params(&p); err != nil {
 			return nil, err
@@ -452,7 +457,7 @@ func (c *hostConn) dispatch(ctx context.Context, req hostRequest) (any, error) {
 		default:
 			return nil, fmt.Errorf("unknown watch mode %q", p.Mode)
 		}
-		return c.watch(ctx, req.ID, p.ID, p.After, p.Mode)
+		return c.watch(ctx, req.ID, p.ID, p.After, p.Mode, p.LivePartials)
 	case "watch.cancel":
 		var p struct {
 			WatchID string `json:"watch_id"`
@@ -498,6 +503,19 @@ func (c *hostConn) dispatch(ctx context.Context, req hostRequest) (any, error) {
 		}
 		c.server.Host.Nudge()
 		return s, nil
+	case "conversation.rename":
+		var p struct {
+			ID               string  `json:"id"`
+			ExpectedRevision uint64  `json:"expected_revision"`
+			Title            *string `json:"title"`
+		}
+		if err := params(&p); err != nil {
+			return nil, err
+		}
+		if p.Title == nil {
+			return nil, fmt.Errorf("title required")
+		}
+		return r.Rename(ctx, p.ID, p.ExpectedRevision, *p.Title)
 	case "conversation.configure":
 		var p struct {
 			ID               string      `json:"id"`
@@ -506,6 +524,9 @@ func (c *hostConn) dispatch(ctx context.Context, req hostRequest) (any, error) {
 		}
 		if err := params(&p); err != nil {
 			return nil, err
+		}
+		if c.server.ValidateConfigChange != nil {
+			return r.configure(ctx, p.ID, p.ExpectedRevision, p.Config, c.server.ValidateConfigChange)
 		}
 		if c.server.ValidateConfig != nil {
 			if err := c.server.ValidateConfig(ctx, p.Config); err != nil {
@@ -898,7 +919,7 @@ func (c *hostConn) dispatch(ctx context.Context, req hostRequest) (any, error) {
 // response to the watch request carries the watch id; events follow with
 // type commit and the same watch id. A client behind by more than the
 // retained history receives a cursor_expired error and must resnapshot.
-func (c *hostConn) watch(ctx context.Context, watchID, conversationID string, after uint64, mode string) (any, error) {
+func (c *hostConn) watch(ctx context.Context, watchID, conversationID string, after uint64, mode string, livePartials bool) (any, error) {
 	if watchID == "" {
 		return nil, fmt.Errorf("watch requires a request id")
 	}
@@ -960,12 +981,19 @@ func (c *hostConn) watch(ctx context.Context, watchID, conversationID string, af
 		}
 	default:
 		c.write(hostResponse{ID: watchID, Type: "response", Method: "conversation.watch", Success: true, Data: map[string]any{"watch_id": watchID, "after": after}})
-		err = rt.Watch(watchCtx, conversationID, after, func(cm storage.Commit) error {
-			// Deliver with a bounded write deadline so a stalled client
-			// cannot hold host memory; the watch ends with an error instead.
+		visit := func(cm storage.Commit) error {
+			// The connection's bounded write deadline also covers previews.
 			c.write(map[string]any{"type": "commit", "watch_id": watchID, "commit": cm})
 			return nil
-		})
+		}
+		if livePartials {
+			err = rt.watchLive(watchCtx, conversationID, after, visit, func(p Partial) error {
+				c.write(map[string]any{"type": "partial", "watch_id": watchID, "partial": p})
+				return nil
+			})
+		} else {
+			err = rt.Watch(watchCtx, conversationID, after, visit)
+		}
 	}
 	c.mu.Lock()
 	if c.watches != nil {
@@ -1020,12 +1048,14 @@ func EventRow(ev core.AgentEvent) (map[string]any, bool) {
 
 // HostModel is one catalog entry returned by model.list.
 type HostModel struct {
-	Provider      string `json:"provider,omitempty"`
-	ID            string `json:"id"`
-	DisplayName   string `json:"display_name,omitempty"`
-	ContextWindow int    `json:"context_window,omitempty"`
-	MaxOutput     int    `json:"max_output,omitempty"`
-	Reasoning     bool   `json:"reasoning"`
+	Provider       string   `json:"provider,omitempty"`
+	ID             string   `json:"id"`
+	DisplayName    string   `json:"display_name,omitempty"`
+	ContextWindow  int      `json:"context_window,omitempty"`
+	MaxOutput      int      `json:"max_output,omitempty"`
+	Reasoning      bool     `json:"reasoning"`
+	Input          []string `json:"input,omitempty"`
+	SupportsVision *bool    `json:"supports_vision,omitempty"`
 }
 
 // hostModels lists the active catalog models of one provider.
@@ -1035,7 +1065,7 @@ func hostModels(providerID string) []HostModel {
 		return out
 	}
 	for _, m := range provider.ModelsForProvider(providerID) {
-		out = append(out, HostModel{Provider: providerID, ID: m.ID, DisplayName: m.DisplayName, ContextWindow: m.ContextWindow, MaxOutput: m.MaxOutput, Reasoning: m.Reasoning})
+		out = append(out, HostModel{Provider: m.Provider, ID: m.ID, DisplayName: m.DisplayName, ContextWindow: m.ContextWindow, MaxOutput: m.MaxOutput, Reasoning: m.Reasoning, Input: append([]string(nil), m.Input...), SupportsVision: m.SupportsVision()})
 	}
 	return out
 }

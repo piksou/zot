@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -91,6 +92,11 @@ func ValidateAndRepairConfig() {
 		fmt.Fprintf(os.Stderr, "zot: config.json: %v (using defaults)\n", err)
 		return
 	}
+	// Preserve a disabled saved selection so resolution can explain the policy
+	// error instead of silently repairing it to another model or provider.
+	if cfg.providerDisabled(cfg.Provider) {
+		return
+	}
 	changed := false
 
 	if cfg.Provider != "" && !isKnownProvider(cfg.Provider) {
@@ -110,11 +116,13 @@ func ValidateAndRepairConfig() {
 			// Gateway providers can serve routed model ids like
 			// "deepseek/deepseek-v4-flash" even when the local catalog does not
 			// know them. Preserve only routed ids; plain typos are still repaired.
-			if cfg.Provider == provider.LMStudioProviderID || isDiscoverableCustomProvider(cfg.Provider) || (isGatewayProvider(cfg.Provider) && isGatewayRoutedModelID(cfg.Model)) {
+			if cfg.Provider == "xai" || cfg.Provider == "cheaperinference" || cfg.Provider == "opper" || cfg.Provider == "cloudgpu" || cfg.Provider == provider.LMStudioProviderID || isDiscoverableCustomProvider(cfg.Provider) || ((isGatewayProvider(cfg.Provider) || cfg.Provider == "runcrate" || cfg.Provider == "uberllm") && isGatewayRoutedModelID(cfg.Model)) {
 				// Local discovery is transient. Preserve the selected LM Studio
 				// or discovery-enabled custom provider ID even if another
-				// provider has an identically named model. Routed gateway IDs
-				// are also valid without a catalog entry.
+				// provider has an identically named model. Routed gateway,
+				// Runcrate, and UberLLM IDs are also valid without a catalog
+				// entry. Cheaper Inference, Opper, and CloudGPU use plain IDs,
+				// which must survive until discovery finishes.
 			} else if m, err := provider.FindModel("", cfg.Model); err == nil {
 				fix := defaultModelForProvider(cfg.Provider)
 				fmt.Fprintf(os.Stderr,
@@ -176,11 +184,19 @@ func refreshCopilotModelAvailability() {
 		provider.SetModelAvailability("github-copilot", nil)
 		return
 	}
-	ids, err := provider.DiscoverCopilotAvailableModels(ctx, cred)
+	_ = refreshCopilotModels(ctx, cred)
+}
+
+// refreshCopilotModels keeps account-specific capabilities in memory only.
+// Use the already resolved credential when starting a continuous host, rather
+// than executing a credential command a second time just to list models.
+func refreshCopilotModels(ctx context.Context, credential string) error {
+	models, err := provider.DiscoverCopilotModels(ctx, credential)
 	if err != nil {
-		return // Keep the previous snapshot, or the catalog on first-load failure.
+		return err // Keep the previous snapshot, or the catalog on first-load failure.
 	}
-	provider.SetModelAvailability("github-copilot", ids)
+	installContinuousModels("github-copilot", models)
+	return nil
 }
 
 // RefreshLlamaCPPModels adds the router's currently loaded models to the
@@ -219,6 +235,33 @@ func refreshModels() {
 		yoloModels, _ = provider.DiscoverYoloAuto(yoloCtx, cred, "")
 	}
 	yoloCancel()
+
+	// The catalog is key-filtered. Refresh independently of the shared cache
+	// so a fresh cache cannot hide models after login or a credential change.
+	cheaperCtx, cheaperCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	var cheaperModels []provider.Model
+	if cred, _, err := resolveCredentialForBackground(cheaperCtx, "cheaperinference"); err == nil {
+		cheaperModels, _ = provider.DiscoverCheaperInference(cheaperCtx, cred, "")
+	}
+	cheaperCancel()
+
+	// Opper's list is scoped to the key's policy, so it also refreshes
+	// independently of the shared cache.
+	opperCtx, opperCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	var opperModels []provider.Model
+	if cred, _, err := resolveCredentialForBackground(opperCtx, "opper"); err == nil {
+		opperModels, _ = provider.DiscoverOpper(opperCtx, cred, "")
+	}
+	opperCancel()
+
+	// xAI's list is credential-scoped. Refresh independently of the shared
+	// cache, and do not execute credential commands in the background.
+	xaiCtx, xaiCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	var xaiModels []provider.Model
+	if cred, _, err := resolveCredentialForBackground(xaiCtx, "xai"); err == nil {
+		xaiModels, _ = provider.DiscoverXAI(xaiCtx, cred, "")
+	}
+	xaiCancel()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -263,8 +306,10 @@ func refreshModels() {
 		// Bedrock resolves SigV4 credentials independently of inference auth.
 		// A default AWS CLI profile can be usable even when zot has no
 		// Bedrock credential registered with its general resolver.
-		if live, err := provider.DiscoverBedrock(ctx, ""); err == nil {
-			all = append(all, live...)
+		if CheckProviderEnabled("amazon-bedrock") == nil {
+			if live, err := provider.DiscoverBedrock(ctx, ""); err == nil {
+				all = append(all, live...)
+			}
 		}
 		if haveOpenRouter {
 			// /models is public; gate on a credential so the picker only
@@ -282,6 +327,36 @@ func refreshModels() {
 		}
 	}
 
+	// A fresh shared cache may predate Runcrate login. Discover its public
+	// catalog when missing, without refreshing unrelated providers or their TTL.
+	if !cacheFresh || !slices.ContainsFunc(cached.Models, func(m provider.Model) bool { return m.Provider == "runcrate" }) {
+		if _, _, err := resolveCredentialForBackground(ctx, "runcrate"); err == nil {
+			if live, err := provider.DiscoverRuncrate(ctx, ""); err == nil {
+				all = append(all, live...)
+			}
+		}
+	}
+
+	// A fresh shared cache may predate CloudGPU login. Discover its public
+	// catalog when missing, without refreshing unrelated providers or their TTL.
+	if !cacheFresh || !slices.ContainsFunc(cached.Models, func(m provider.Model) bool { return m.Provider == "cloudgpu" }) {
+		if _, _, err := resolveCredentialForBackground(ctx, "cloudgpu"); err == nil {
+			if live, err := provider.DiscoverCloudGPU(ctx, ""); err == nil {
+				all = append(all, live...)
+			}
+		}
+	}
+
+	// A fresh shared cache may predate UberLLM login. Discover its public
+	// catalog when missing, without refreshing unrelated providers or their TTL.
+	if !cacheFresh || !slices.ContainsFunc(cached.Models, func(m provider.Model) bool { return m.Provider == "uberllm" }) {
+		if _, _, err := resolveCredentialForBackground(ctx, "uberllm"); err == nil {
+			if live, err := provider.DiscoverUberLLM(ctx, ""); err == nil {
+				all = append(all, live...)
+			}
+		}
+	}
+
 	// Presets are per-account and require auth. Fetch them even when the
 	// public /models cache is still fresh so @preset/{slug} shows up in
 	// the picker without waiting out CacheTTL.
@@ -293,6 +368,9 @@ func refreshModels() {
 
 	// Do not carry forward another key's models or limits, even on failure.
 	all = mergeYoloAutoModels(all, yoloModels)
+	all = mergeCheaperInferenceModels(all, cheaperModels)
+	all = mergeOpperModels(all, opperModels)
+	all = mergeXAIModels(all, xaiModels)
 	provider.SetLiveModels(all)
 	// Keep explicit metadata overrides above refreshed server catalogs.
 	LoadUserModels()
@@ -313,6 +391,42 @@ func mergeYoloAutoModels(existing, live []provider.Model) []provider.Model {
 	out := make([]provider.Model, 0, len(existing)+len(live))
 	for _, model := range existing {
 		if model.Provider != "yolo-auto" {
+			out = append(out, model)
+		}
+	}
+	return append(out, live...)
+}
+
+// mergeCheaperInferenceModels drops cached account entries even on discovery
+// failure or logout. The static seed remains available as an offline fallback.
+func mergeCheaperInferenceModels(existing, live []provider.Model) []provider.Model {
+	out := make([]provider.Model, 0, len(existing)+len(live))
+	for _, model := range existing {
+		if model.Provider != "cheaperinference" {
+			out = append(out, model)
+		}
+	}
+	return append(out, live...)
+}
+
+// mergeOpperModels drops cached Opper entries even on discovery failure or
+// logout. The static seed remains available as an offline fallback.
+func mergeOpperModels(existing, live []provider.Model) []provider.Model {
+	out := make([]provider.Model, 0, len(existing)+len(live))
+	for _, model := range existing {
+		if model.Provider != "opper" {
+			out = append(out, model)
+		}
+	}
+	return append(out, live...)
+}
+
+// mergeXAIModels removes old credential-scoped metadata on failure or logout.
+// Built-in entries remain the offline fallback through SetLiveModels.
+func mergeXAIModels(existing, live []provider.Model) []provider.Model {
+	out := make([]provider.Model, 0, len(existing)+len(live))
+	for _, model := range existing {
+		if model.Provider != "xai" {
 			out = append(out, model)
 		}
 	}

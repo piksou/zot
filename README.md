@@ -6,7 +6,7 @@
 <br>
 <p align="center">
   <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-MIT-blue"></a>
-  <img alt="Go 1.25+" src="https://img.shields.io/badge/Go-1.25+-00ADD8?logo=go&logoColor=white">
+  <img alt="Go 1.25.5+" src="https://img.shields.io/badge/Go-1.25.5+-00ADD8?logo=go&logoColor=white">
   <img alt="30+ providers" src="https://img.shields.io/badge/providers-30+-34E2EA">
 </p>
 <p align="center">
@@ -27,7 +27,7 @@ Yet another coding agent harness, lightweight and written (vibe-slopped) in go.
 - standing instructions via `AGENTS.md` files (global and per-project); see [Persistent instructions](#persistent-instructions-agentsmd).
 - reusable instructions via `SKILL.md` files; see [docs/skills.md](docs/skills.md).
 - portable agents from local directories, `.zot` files, or temporary public GitHub downloads; see [docs/zotfiles.md](docs/zotfiles.md).
-- durable, crash-recoverable runs in a persistent local store via `zot continuous run`, or hosted for multiple clients with `zot continuous serve`, `zot continuous attach`, and `zot --continuous`. Interrupted tools are reported, never silently repeated; approvals, steering, budgets, and tasks are persisted. Experimental, see [docs/continuous.md](docs/continuous.md).
+- durable, crash-recoverable runs in a persistent local store via `zot continuous run`, or hosted for multiple clients with `zot continuous serve`, `zot continuous attach`, and `zot --continuous`. Interrupted tools are reported, never silently repeated; approvals, steering, budgets, and tasks are persisted. Stores are a local journal or SQLite file, or optionally an external PostgreSQL server (`--backend postgres`). Experimental, see [docs/continuous.md](docs/continuous.md).
 
 ## Install
 
@@ -74,7 +74,7 @@ Every release on the [releases page](https://github.com/patriceckhart/zot/releas
 
 ## Authenticate
 
-The easiest way is to just run `zot` and type `/login`. The TUI opens even without credentials and walks you through a browser-based login flow.
+The easiest way is to just run `zot` and type `/login`. The TUI opens even without credentials. API keys are entered directly in a hidden terminal input, including over SSH. Subscription login uses the provider's browser or device-code flow.
 
 ### Credential lookup order
 
@@ -82,12 +82,29 @@ The easiest way is to just run `zot` and type `/login`. The TUI opens even witho
 2. provider-specific env var (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `KIMI_API_KEY`, `MOONSHOT_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY`, `CEREBRAS_API_KEY`, `TOGETHER_API_KEY`, `HF_TOKEN`, `ZAI_API_KEY`, `XIAOMI_API_KEY`, `MINIMAX_API_KEY`, `FIREWORKS_API_KEY`, `AI_GATEWAY_API_KEY`, `COPILOT_GITHUB_TOKEN`, `GITHUB_COPILOT_TOKEN`, and others for provider-specific backends)
 3. `$ZOT_HOME/auth.json` (API key or OAuth token; mode 0600)
 
-`$ZOT_HOME` defaults to:
+`ZOT_HOME` is an optional environment variable that overrides zot's state directory.
+When it is unset or empty, zot resolves the directory internally:
 - All platforms: `$XDG_STATE_HOME/zot` when `XDG_STATE_HOME` is set
 - All platforms fallback: the directory containing the zot executable
 - macOS fallback: `~/Library/Application Support/zot`
 - Linux fallback: `~/.local/state/zot`
 - Windows fallback: `%LOCALAPPDATA%\zot`
+
+zot does not populate `ZOT_HOME` in your shell. An empty `echo "$ZOT_HOME"`
+is normal and does not mean configuration is missing. Throughout these docs,
+`$ZOT_HOME` is shorthand for the resolved state directory, not a guarantee that
+the environment variable is set.
+
+Before using `$ZOT_HOME` in shell commands, set it to your existing state
+directory. For example, on Linux with the default location:
+
+```sh
+export ZOT_HOME="${XDG_STATE_HOME:-$HOME/.local/state}/zot"
+```
+
+To make that variable available in future shells, add the export to your shell's
+startup file. This is optional for running zot. If you already use a custom state
+directory, use that path instead to avoid switching to a different configuration.
 
 ### API keys from commands
 
@@ -111,11 +128,24 @@ zot runs the command only when that provider is selected, not while checking log
 
 Treat `auth.json` as executable configuration: anyone who can modify it can cause zot to run a program under your user account. zot does not interpret `!` prefixes or execute command strings through a shell.
 
+### Headless API-key setup
+
+Use `zot auth set <provider>` for a hidden terminal prompt without starting
+the TUI, or `zot auth set <provider> --stdin < /path/to/protected-key.txt`
+for scripts. Keys are not accepted as positional arguments, to avoid exposing
+them in process listings and shell history. Both forms validate the key where
+supported and save it to `$ZOT_HOME/auth.json`. Custom providers must already
+be configured in `models.json`.
+
+For subscription login over SSH, use the existing copy-code or device flows,
+or forward the provider's fixed callback port. See
+[headless and SSH authentication](docs/providers.md#headless-and-ssh-authentication).
+
 ### `/login` flow
 
 Run `zot` and type `/login`. Pick one of two methods:
 
-- **API key**: a small local web server starts on `127.0.0.1:<free-port>`, your browser opens a form, you pick a provider from the full API-key provider list, paste the key, and zot saves it to `auth.json` if accepted. Providers with a lightweight model-list endpoint are probed before saving; provider backends that need extra project/account env vars are saved directly.
+- **API key**: pick a provider, paste the key into the masked terminal input, and press Enter to validate and save it to `auth.json`. No browser or callback server is needed. Providers with a lightweight model-list endpoint are probed before saving. Providers needing extra project/account settings show setup guidance instead.
 - **Subscription**: use your Claude Pro/Max, ChatGPT Plus/Pro, Kimi Code, SuperGrok/X Premium, or GitHub Copilot subscription. DeepSeek and Google Gemini do **not** have a subscription login path. For those, use the API-key flow.
   - For Anthropic, choose browser callback (`localhost:53692`) or copy code before starting login. Browser callback also accepts a pasted code or full redirect URL from the same authorization link. Copy code uses Anthropic's hosted redirect and works over SSH or on headless machines without a local callback server. Anthropic uses the Claude Code OAuth flow. Messages go to `api.anthropic.com` with a bearer token and the Claude Code identity headers.
   - OpenAI uses the Codex CLI OAuth flow with a browser callback on `localhost:1455`. The same authorization link also accepts a pasted code or full redirect URL if the browser cannot reach zot's callback port (for example, over SSH). Copy the final redirect URL from the browser address bar, even if the page fails to load locally. The callback port must still be available on the machine running zot. Messages go to `chatgpt.com/backend-api/codex/responses` with the `chatgpt-account-id` extracted from the returned id_token.
@@ -144,13 +174,115 @@ $ZOT_HOME/
 ├── models-cache.json   # live /v1/models discovery cache (6h ttl)
 ├── AGENTS.md           # optional: global instructions appended to the prompt
 ├── SYSTEM.md           # optional: replaces the default system prompt
+├── COMPACT.md          # optional: replacement compaction template
 ├── skills/             # optional: user SKILL.md files
 ├── themes/             # optional: user theme JSON files
 ├── extensions/         # installed extensions, one dir per extension
+├── docs/               # bundled reference and website Markdown, start at index.md
 └── logs/               # app log files
 ```
 
 Drop a `SYSTEM.md` in `$ZOT_HOME` to replace the built-in identity and zot-docs guidance for every run. `--system-prompt` still wins per-invocation. Pass an empty value (`--system-prompt ""`) to intentionally omit the built-in identity. Custom prompts still receive appended instructions and generated context, including `AGENTS.md`, skills, auto-swarm guidance when enabled, and the date/cwd footer. Delete the file to revert to the default.
+
+The default identity is tool-independent. Built-in editing guidance follows the available tool set, including `--no-tools` and restricted `--tools` selections. The docs guidance mentions `read` only when available. Shell-based editing is discouraged only when `bash`, `edit`, and `write` are all available. On Windows, the cmd.exe shell hint is included only when `bash` is available. Custom prompts replace the built-in editing guidance as well as the identity and docs guidance.
+
+### Offline documentation
+
+Zot installs its bundled Markdown into `$ZOT_HOME/docs` when configuring the agent.
+Start with `index.md` for a catalog of all installed pages, including quickstart,
+tools, settings, sessions, providers, RPC, and extension development. Documentation
+is embedded in the binary, so reading it requires no network access or checkout.
+Matching files are left untouched, outdated bundled files are refreshed, and
+unrelated files are retained.
+
+The bundle combines repository reference docs with a build-time snapshot of
+[zot.sh documentation](https://www.zot.sh/docs). Repository references win when
+filenames overlap. Website-only pages may describe features newer than the binary.
+`website-source.txt` records downloaded-content hashes and `website-license.txt`
+contains the website documentation license. Links to bundled documentation pages
+are rewritten to local Markdown paths during installation.
+
+Website pages are downloaded during builds, not maintained as a second copy in
+this repository. GitHub release binaries include them. Local `make build` and
+`make install` warn and fall back to a validated cache if the website is unreachable,
+or repository docs only if no cache exists. Plain `go build` and `go install`
+embed whatever docs are available locally without downloading. Go dependencies
+must still be available locally. Release builds require a successful docs download.
+
+### Compaction mode
+
+Choose the compaction mode in `$ZOT_HOME/config.json`, then restart zot:
+
+```json
+{
+  "compaction_mode": "in_place"
+}
+```
+
+- `side` (default): send the transcript as text to a separate summarization request
+  with its own system prompt and no tools. This preserves existing behavior.
+- `in_place`: keep the active model, system prompt, tool definitions, reasoning
+  settings, and structured message prefix, then append a summary instruction.
+  This makes provider prompt-cache reuse possible, but cache hits and speedups
+  depend on the provider. When recent messages are retained verbatim, only the
+  older prefix is sent for summarization. Context-window or payload-size rejection
+  retries once using the side request. An unexpected tool call or an empty summary
+  retries in place once with a stronger instruction to output a non-empty summary
+  without tools, then falls back to the side request if either problem persists.
+  Recovery is limited to two in-place attempts and one side request. The side
+  fallback can still fail, including if it is too large or returns an empty summary.
+
+Both modes apply to manual and automatic compaction and continuous-host summaries.
+Zot never executes local tools during summarization. Failed attempts do not replace
+history, and failed tool-call responses are not included in retries. Cancellation,
+authentication errors, and request-transform failures do not trigger recovery.
+Provider-hosted tools remain advertised
+in in-place mode and may run remotely despite the no-tools instruction. Use side
+mode to avoid advertising them. In-place mode uses the active model, not a
+separately configured compaction model. The mode is a startup setting, not a live
+`/settings` toggle or a per-request RPC option. Direct core users can set
+`Agent.CompactionMode` to `"side"` or `"in_place"` before use.
+
+### Compaction instructions
+
+Create `$ZOT_HOME/COMPACT.md` to replace the built-in summary template for manual
+(`/compact`) and automatic compaction. The file controls the summary's content
+and format. For per-run additions, use the repeatable flag:
+
+```sh
+zot --append-compaction-prompt "Reference Markdown documents by path instead of repeating their contents."
+```
+
+A nonblank `COMPACT.md` replaces the built-in summary template. Missing or blank
+files use the built-in template. Flag values are appended to the selected template
+in command-line order. In side mode, the separate summarization system prompt
+still requires summarizing rather than continuing the conversation, but does not
+impose the built-in format when a custom template is used. In-place mode puts
+that requirement in the final summary instruction instead. Other file-read failures stop
+startup with an error.
+Instructions are loaded when the agent is configured, so restart zot after
+editing the file. They also apply to resumed sessions, but are not stored as
+session settings. Normal system-prompt overrides and `AGENTS.md` do not configure
+the side summarization request. In-place mode retains the active system prompt,
+including its normal overrides and loaded instructions.
+
+For example, `COMPACT.md` could contain:
+
+```markdown
+Summarize the conversation as a concise handoff for another coding assistant.
+Use sections for current work, completed changes, unresolved issues, key decisions,
+and next steps.
+Reference existing Markdown documents by exact path instead of repeating their
+contents. Preserve essential context that is not recorded in those documents.
+```
+
+The summarizer cannot execute local tools in either mode. It cannot open local
+referenced files or verify that their contents are sufficient for resuming work.
+The Go SDK exposes `Config.AppendCompactionPrompt`. Direct core users can set
+`Agent.CompactionPrompt` to replace the template and `Agent.CompactionInstructions`
+to append guidance before use. Continuous-mode summaries use the same
+configured instructions, followed by any per-request `conversation.compact`
+instructions. No customization leaves the existing compaction behavior unchanged.
 
 ### Configuration files
 
@@ -160,7 +292,7 @@ zot keeps both configuration and runtime state under `$ZOT_HOME`, even when that
 - `models.json` optionally defines model metadata and provider endpoints (`baseUrl`). Adding a model here does not select it as the default. See [Custom models](#custom-models).
 - `auth.json` stores credentials, not model definitions. Prefer `/login` for supported providers, and keep secrets out of `config.json` and `models.json`.
 
-Neither `config.json` nor `models.json` is required to start zot with an explicit provider and model. Without a saved or explicit provider, zot defaults to Anthropic and may offer login if no usable credentials are available. Ollama needs no login. See [Local models with ollama](#local-models-with-ollama) for minimal configuration and remote-server examples.
+Neither `config.json` nor `models.json` is required to start zot with an explicit provider and model. Without a saved or explicit provider, zot defaults to Anthropic and may offer login if no usable credentials are available. Without a saved or explicit model, Anthropic uses `claude-sonnet-5-5`. Ollama needs no login. See [Local models with ollama](#local-models-with-ollama) for minimal configuration and remote-server examples.
 
 ### HTTP proxy
 
@@ -176,24 +308,44 @@ The setting is applied at startup to both HTTP and HTTPS traffic. Existing `HTTP
 
 ### Configurable shortcuts
 
-Interactive keybindings can be added to `$ZOT_HOME/config.json` under `keymap`. Each key is a case-insensitive chord made of at least one modifier (`ctrl`, `alt`/`option`, `shift`, `cmd`/`super`) plus a single character or a named key (`enter`, `tab`, `space`, `esc`, `backspace`, `delete`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`). Each value is a slash command: built-in commands, extension commands, and explicitly invoked `/skill:<name>` all work.
+Interactive keybindings can be added to `$ZOT_HOME/config.json` under `keymap`. Each key is a case-insensitive chord made of at least one modifier (`ctrl`, `alt`/`option`, `shift`, `cmd`/`super`) plus a single character or a named key (`enter`, `tab`, `space`, `esc`, `backspace`, `delete`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`). Each value is either a slash-command string or a navigation action object. Built-in commands, extension commands, and explicitly invoked `/skill:<name>` all work as strings.
 
 ```json
 {
   "keymap": {
     "ctrl+s": "/settings",
     "ctrl+g": "/git-tools:status",
-    "alt+r": "/skill:code-review"
+    "alt+r": "/skill:code-review",
+    "ctrl+n": { "action": "next", "context": "navigation" },
+    "ctrl+p": { "action": "previous", "context": "navigation" }
   }
 }
 ```
 
-Shortcuts run in the main interactive input and use the same dispatch path as
-typing the command. They do not apply while a dialog, extension panel, or
-tool confirmation has focus. Entries that cannot be bound are skipped and
-reported at startup (the message clears with `/clear`): unmodified keys such
-as `enter` or `g`, values that do not start with `/`, and the reserved
-`ctrl+c`, `ctrl+d`, and `esc` chords. `/help` lists the active bindings.
+Slash-command shortcuts run in the main interactive input and use the same
+dispatch path as typing the command. They do not apply while a dialog,
+extension panel, or tool confirmation has focus.
+
+Navigation objects support `"next"` and `"previous"` with the required context
+`"navigation"`. They act like Down and Up in built-in lists and scrollable
+views, including confirmations, and in slash, file, and path suggestion
+popups. Filterable lists keep navigation available while editing the filter.
+Text-only subviews and the main editor without a popup ignore these actions,
+so they do not edit text, browse prompt history, or scroll the main chat.
+Extension panels control their own navigation and do not use these actions.
+There are no default Ctrl+n/p aliases. Add the entries above to enable them,
+or choose other modified chords. Existing arrows continue to work.
+
+Restart zot after changing `config.json`. `/help` lists the active bindings.
+Unbindable chords, invalid command strings, unsupported actions or contexts,
+and the reserved `ctrl+c`, `ctrl+d`, and `esc` chords are skipped and reported
+at startup (the message clears with `/clear`). Unmodified keys such as `enter`
+or `g` cannot be rebound. Malformed binding values (neither a string nor an
+action object, wrong field types, or unknown object fields) cause a config
+parse error. Existing string-valued keymaps remain compatible, and saving
+other settings preserves both command and action entries. Saving refuses to
+overwrite an existing config that cannot be read, parsed, or validated.
+Correct the config first, then retry the settings change.
 
 Terminal limitations: without enhanced keyboard reporting (kitty keyboard
 protocol or xterm `modifyOtherKeys`), a terminal cannot distinguish
@@ -234,7 +386,9 @@ Treat questions and discussions as requests for explanation. Do not edit files o
 
 ## Changelog on update
 
-The first time you launch a newer zot binary, the TUI shows the GitHub release notes for all published releases newer than the last dismissed version, up to the running version. Notes are grouped by version, newest first, so upgrading across multiple versions includes the intervening changes. Use up/down or page up/down to scroll, and any other key to close. The running version is recorded in `config.json`'s `last_changelog_shown` when you dismiss the overlay. Fresh installs don't see a changelog (no upgrade has happened yet). Local builds (`0.0.0`) show only the latest release. The fetch is best-effort with a four-second overall deadline: a network failure, incomplete pagination, or a missing running release silently skips the overlay, with another attempt on the next launch.
+The interactive welcome text remains at the start of the scrolling chat, followed by update notices, release notes, startup extension notifications, and loaded-resource information. Late startup results update this section rather than appearing between the conversation and input. Runtime extension messages stay near the input. Extensions with asynchronous initialization should mark their notifications with `startup: true` (Go SDK: `NotifyStartup`) so zot can distinguish them from runtime messages after interaction begins. See [extension notifications](docs/extensions.md#notify-one-way-any-time).
+
+The first time you launch a newer zot binary, the TUI shows the GitHub release notes for all published releases newer than the last shown version, up to the running version. Notes are grouped by version, newest first, so upgrading across multiple versions includes the intervening changes. They appear below the welcome text in the scrolling chat without opening an overlay or taking keyboard focus. The version is recorded in `config.json`'s `last_changelog_shown` when the notes are added to the startup section. Fresh installs don't see a changelog (no upgrade has happened yet). Local builds (`0.0.0`) show only the latest release. The fetch is best-effort with a four-second overall deadline: a network failure, incomplete pagination, or a missing running release silently skips the notes, with another attempt on the next launch.
 
 ## Usage
 
@@ -249,6 +403,7 @@ zot --json "refactor main.go"    # newline-delimited json events, exit
 zot --continue                   # resume the most recent session for this cwd
 zot --resume                     # pick a session to resume
 zot --list-models                # show supported models
+zot --list-models-json           # picker-visible catalog as JSON, for extensions
 zot --help
 ```
 
@@ -265,30 +420,91 @@ Print-mode stats contain `provider`, `model`, `prompt_tokens`, `reasoning_tokens
 | `--insecure` | Skip TLS certificate verification for the explicit `--base-url` endpoint or a `baseUrl` defined for a user model in `models.json` (self-signed local/internal inference servers). Built-in providers, auth, and model discovery keep normal TLS verification. |
 | `--system-prompt <text>` | Replace the default system prompt for this run (also overrides `$ZOT_HOME/SYSTEM.md`; pass `""` for no built-in identity). |
 | `--append-system-prompt <text>` | Append text to the system prompt (repeatable). |
+| `--append-compaction-prompt <text>` | Append compaction instructions after `$ZOT_HOME/COMPACT.md` (repeatable). |
 | `--reasoning off\|minimum\|low\|medium\|high\|xhigh\|max` | Set the reasoning level on supported models (default: off). `max` is a separate opt-in tier above `xhigh`. |
+| `--show-reasoning` | Show live reasoning and retain a compact tail before each reply in interactive mode. Explicitly opt in to `reasoning_delta` events in JSON/RPC mode. Does not change reasoning effort. |
 | `--stats <path>` | With `-p`/`--print`, write generation statistics as JSON. |
 | `-c`, `--continue` | Resume the latest session for this cwd. |
 | `-r`, `--resume` | Pick a session to resume. |
 | `--session <path>` | Resume a specific session file. |
+| `-s`, `--session-name <name>` | Create or resume a session by its readable alias in this cwd. |
 | `--no-session` | Don't read or write session files. |
 | `--cwd <path>` | Use `<path>` as the working directory. |
 | `--no-tools` | Disable all tools. |
 | `--tools <csv>` | Only enable the listed tools. |
 | `--max-steps <n>` | Cap agent loop iterations (default 50). |
 | `-e`, `--ext <path>` | Load an extension from `<path>` for this run (repeatable; wins against installed extensions of the same name). |
-| `--no-ext` | Skip extension discovery for this run. `--ext` still works on top, so `--no-ext --ext ./x` runs only `x`. |
+| `--no-ext` | Skip extension discovery for this run. `--ext` still works on top, so `--no-ext --ext ./x` runs only `x`. Built-in MCP is unaffected. |
+| `--no-mcp` | Skip built-in MCP servers for this run. |
 | `--no-skill` | Disable all skills, including built-ins. No `skill` tool is registered and the system prompt has no skill manifest. |
 | `--no-context-files`, `-nc` | Disable discovery and loading of global and project `AGENTS.md` files. |
 | `--no-yolo` | Confirm every tool call before it runs (interactive TUI only). A dialog shows the tool name and a one-line preview of its args, while edit calls show the proposed diff in the tool panel, with four choices: yes, yes-always-this-tool-this-session, yes-always-this-session, no. Press `/` while the dialog is focused to run a slash command first; closing its input or child dialog returns to the pending confirmation. Ignored with a stderr warning in print / json / rpc modes, where tools still run freely so scripts and automation keep working. |
 
 ## Tools
 
-- `read`: read text files, or inline images (PNG, JPEG, GIF, WebP). BMP and TIFF files are converted to PNG before sending to the model. Other image formats are not supported. Model and provider image support may vary.
+- `read`: read text files, or inline images (PNG, JPEG, GIF, WebP). BMP and TIFF files are converted to PNG before sending to the model. Other image formats are not supported. HEIC, HEIF, AVIF, JPEG 2000, and JPEG XL files are recognized and rejected with an error naming the format, so convert them to PNG or JPEG first. Model and provider image support may vary.
 - `write`: create or overwrite files, making parent directories as needed.
 - `edit`: one or more exact-match replacements in an existing file.
 - `bash`: run a command in the session cwd with merged stdout/stderr and a timeout. On Unix, zot uses `/bin/bash -c` when available, then `bash -c` from `PATH`, and falls back to POSIX `/bin/sh -c` when Bash is unavailable. On Windows, it uses `cmd /C`. macOS ships Bash 3.2 by default, so newer Bash features may be unavailable.
 
-When the sandbox is on (see `/jail`), filesystem tools refuse paths outside the session cwd and `bash` applies best-effort command checks. Jail mode is an accident-prevention guardrail, not a security boundary.
+In the interactive UI on Unix, a leading `cd <cwd> &&` in a Bash command is shown in muted colors when its literal path exactly matches the call's working directory. Quoted paths are supported. Expansions and ambiguous shell syntax are left unchanged. This only changes presentation, not execution or saved tool output. Calls restored from a saved session keep their original styling because their call-time working directory is not recorded.
+
+When the sandbox is on (see `/jail`), filesystem tools refuse paths outside the session cwd, except that `read` and `glob` can access loaded extension directories. `bash` applies best-effort command checks. Jail mode is an accident-prevention guardrail, not a security boundary.
+
+### Shell execution timeout
+
+Set an optional maximum execution time in seconds in `$ZOT_HOME/config.json`:
+
+```json
+{
+  "shell_timeout_seconds": 120
+}
+```
+
+Restart zot after editing this setting. Omitted or `0` means unlimited. Positive integers up to 9223372036 are accepted. Negative, fractional, and overflowing values are rejected. The limit applies to the built-in `bash` and optional `powershell` tools, including shell calls from codemode and subagents, interactive `!` commands, and .zot agent shell pre-hooks. Continuous workers use their own config.
+
+A tool call's optional `timeout` argument can shorten the configured limit, but cannot extend or disable it. The execution timer starts after permission checks, not while waiting for approval. Caller cancellation and earlier caller deadlines still apply. Expired commands return an error with `timed_out` status and captured output. Other tools, MCP servers, and extension subprocesses are unaffected.
+
+On Unix, cancellation targets the local process group. On Windows, it terminates the direct shell and bounds output draining, but does not guarantee descendant termination. Commands running inside containers or on remote hosts may continue after the local client stops. This is not a security boundary.
+
+### Configured shell and container execution
+
+Set `shell` in `$ZOT_HOME/config.json` to an argv prefix. zot appends each command as one final argument, without splitting or interpolating the configured arguments. For a local shell:
+
+```json
+{
+  "shell": ["/bin/zsh", "-c"]
+}
+```
+
+To run shell commands in an existing Apple container while keeping zot, extensions, codemode, and file tools on the host:
+
+```json
+{
+  "shell": ["container", "exec", "-i", "-w", "/absolute/path/to/project", "mydev", "bash", "-c"]
+}
+```
+
+For Docker, replace `"container"` with `"docker"`. Bind-mount the workspace into the container at the same absolute path, and set `-w` to that path. The path in the setting is literal, not a placeholder expanded by zot. Update it when switching projects. The container must already be running and have the selected shell installed. Do not allocate a TTY with `-t`.
+
+Restart zot after editing the setting. It applies to the `bash` tool (including calls from codemode), interactive `!` commands, .zot agent shell pre-hooks, and continuous workers using their own config. The optional PowerShell tool and extension subprocesses are unaffected. Omitting `shell`, or setting it to `null` or `[]`, preserves the default shell auto-detection. Invalid argv types, empty executable names, and NUL characters are rejected. An unavailable executable fails the call rather than falling back to a local shell.
+
+The subprocess still starts in the host session cwd and inherits the host environment. Container environment and working-directory forwarding depend on the wrapper's arguments. Timeouts and cancellation stop the local client process (and its local process group on Unix), but a command inside a container or on a remote host may keep running. Permission and jail checks still inspect the original command before execution. A configured shell is trusted executable configuration, not a security boundary.
+
+### Bash startup file
+
+To customize the agent's Bash commands, create a `.bashrc` in zot's global state directory (the resolved zot home described above). This respects `ZOT_HOME`, then `XDG_STATE_HOME`, then the platform default. For example:
+
+```bash
+alias la='ls -la'
+export PAGER=cat
+```
+
+When Bash is available, zot sources this optional file before each command, with alias expansion enabled. Bash remains non-interactive and does not automatically read your usual `~/.bashrc`. An inherited `BASH_ENV` is still read first, so zot's file can override its definitions. Each call starts a fresh shell, so shell state does not persist between calls. Startup output is included in tool output. A missing file is ignored, while an unreadable or invalid file, or a nonzero return from sourcing it, prevents the requested command from running.
+
+This also applies to interactive `!` commands, .zot agent pre-hooks, and workers using the Bash tool. With `shell` configured, zot loads this file only for a direct `["bash", "-c"]` invocation (including a path to Bash). Wrappers, container shells, other argument combinations, POSIX `sh`, Windows `cmd`, and the optional PowerShell tool do not load it. zot never injects the host startup path into a wrapper or automatically sources a project-local startup file.
+
+Treat this file as trusted executable configuration. Anyone who can modify it can run code as your user. Aliases and functions can change the behavior of permission-checked commands, and jail mode remains a best-effort guardrail, not a security boundary.
 
 ### Codemode
 
@@ -321,7 +537,7 @@ PowerShell is blocked while `/jail` is active because the existing shell checks 
 
 ## Modes
 
-- **Interactive** (default): chat TUI with streaming output, spinner, cost meter, slash commands.
+- **Interactive** (default): chat TUI with streaming output, spinner, cost meter, slash commands. Markdown tables show column-aligned dividers between rows, but not below the final data row. Wrapped lines stay together within each row.
 - **Print**: `zot -p "prompt"` runs the agent to completion and writes only the final assistant text to stdout.
 - **Stream**: `zot --stream "prompt"` runs without the TUI and writes assistant text to stdout as it arrives. Tool activity goes to stderr.
 - **Piped input**: when no mode is specified, piped stdin selects print mode. Print, stream, and JSON modes prepend piped stdin to the positional prompt, separated by a newline. For example, `echo "list all go files" | zot` or `cat README.md | zot -p "summarize this text"`.
@@ -357,14 +573,14 @@ Slash command names are case-insensitive in the TUI and messaging backends; argu
 | Command | Description |
 |---|---|
 | `/help` | Show key bindings and commands. |
-| `/login` | Log in via API key or subscription (opens a dialog). |
+| `/login` | Log in via API key or subscription without clearing the current conversation. |
 | `/logout [provider]` | Clear credentials for any logged-in provider, or all when omitted. `/logout openai-codex` clears ChatGPT/Codex subscription auth while preserving a public OpenAI API key; `/logout kimi` also disables fallback to the official Kimi Code CLI token until you log in to Kimi through zot again. |
 | `/model` | Pick a model from a list (or `/model <id>` to set directly). |
 | `/reasoning` | Set the reasoning level for subsequent model calls. |
 | `/llama` | Connect to the configured llama.cpp router, load, unload, or remove cached models, and search/download GGUF models from Hugging Face with live progress. Shown after llama.cpp login is configured. |
 | `/sessions` | Resume a previous session for this directory. |
 | `/new` | Persist the current conversation and start a fresh session in the same directory. Unavailable with `--no-session`. |
-| `/session` | Five ops on the current session: inspect its `timeline`, `export` to a portable `.zotsession` file, `import` one back in, `fork` from a past user message, or view its branch `tree`. Opens a picker without an argument; direct forms include `/session timeline`, `/session export [path]`, `/session import <path>`, `/session fork`, and `/session tree`. Default export destination is `~/Downloads`. |
+| `/session` | Show the current session UUID and alias, inspect its `timeline`, `export` to a portable `.zotsession` file, `import` one back in, `fork` from a past user message, view its branch `tree`, or `copy-id` to the clipboard. Opens a picker without an argument. Default export destination is `~/Downloads`. |
 | `/jump` | Scroll the chat to a previous turn (or `/jump <text>` to filter). |
 | `/btw` | Side chat with full context that doesn't add to the main thread. |
 | `/swarm` | Spawn, monitor, and chat with background subagents. Each runs in parallel with your main session and shares its working directory. |
@@ -373,9 +589,10 @@ Slash command names are case-insensitive in the TUI and messaging backends; argu
 | `/study` | Run the canned prompt "Read and understand everything in the current directory." so the agent has full project context before you start asking targeted questions. Pass a path — typed, drag-dropped, or selected via `@` — to target a specific file or directory instead: `/study [dir:packages/]`, `/study cmd/zot/main.go`. |
 | `/jail` | Confine tools to the current directory. |
 | `/unjail` | Allow tools to touch paths outside again. |
+| `/mcp [add\|reload\|help]` | Open the MCP server manager (list, add, sign in, enable or disable, exposure, tools, reconnect, remove, each with a one-key shortcut). `add` opens the add wizard directly, `reload` reconnects all servers without restarting extensions, `help` prints text status. `reconnect`, `login`, and `logout` with a server name work in every mode. |
 | `/reload-ext` | Hot-reload all extensions (re-read manifests, respawn subprocesses, rebuild tool registry). |
 | `/telegram` | Connect, disconnect, or show status of the Telegram bridge (takes `connect` / `disconnect` / `status` as an optional argument; opens a picker without one). When connected, DMs from the paired user become prompts in the running session and the assistant's replies are mirrored back to Telegram. Alias: `/tg`. |
-| `/settings` | Change persistent settings, including inline images, auto-swarm, and the auto-compact threshold. Saved to `$ZOT_HOME/config.json`; takes effect immediately. |
+| `/settings` | Change persistent settings, including inline images, auto-swarm, and the auto-compact threshold. Changes take effect immediately and are saved to `$ZOT_HOME/config.json`. The main settings footer shows the running zot version when there is room. |
 | `/clear` | Clear the chat transcript. |
 | `/exit` | Exit zot. |
 
@@ -383,19 +600,26 @@ Extension-registered commands appear under a divider at the bottom of the popup,
 
 ### Shell escape (`!command`)
 
-Type `!` followed by a command to run it directly without going through the model. Everything after the `!` is passed to the same shell the `bash` tool uses (`/bin/bash -c` when available on Unix, then `bash -c` from `PATH`, with POSIX `/bin/sh -c` as a fallback; `cmd /C` on Windows), runs in the session working directory, and honors the `/jail` sandbox. The command, merged output, and exit status are appended to the transcript as user context, so the model can use them on the next turn. Running the command does not itself start a model turn. A running `!command` shares the busy state with the agent: `esc` cancels it, and you cannot start one while a turn (or another shell escape) is in flight.
+Type `!` followed by a command to run it directly without going through the model. Everything after the `!` is passed to the same shell the `bash` tool uses (the configured `shell` argv prefix when set, otherwise `/bin/bash -c` when available on Unix, then `bash -c` from `PATH`, with POSIX `/bin/sh -c` as a fallback; `cmd /C` on Windows), runs in the session working directory, and honors the `/jail` sandbox. The command, merged output, and exit status are appended to the transcript as user context, so the model can use them on the next turn. Running the command does not itself start a model turn. A running `!command` shares the busy state with the agent: `esc` cancels it, and you cannot start one while a turn (or another shell escape) is in flight.
+
+When the input starts with `!` (except the `!@` file picker), Ctrl+V text paste and terminal paste insert text without automatic path quoting or file placeholders. For example, pasting `~/.cache/huggingface/hub` after `!ls ` preserves shell tilde expansion. Quote or escape paths with spaces yourself. Pasting does not execute the command, press Enter to run it.
 
 After a shell command finishes, `up` / `down` input history recalls it with the leading `!`, without its output or exit status. This also works when resuming sessions saved with command metadata. Shell commands from older sessions without that metadata remain excluded from input history.
 
 ### `/sessions`
 
+New sessions show a readable alias such as `[chatty-lake]` beside their title or first prompt. The alias is a stable lookup name, separate from the editable display title.
+
 Shows previous sessions for the current working directory, newest first, with timestamp, model, message count, cost, and the first user prompt. Pick one with `up`/`down`, `enter` to resume, `r` to rename, `d` to delete, or `esc` to cancel. Deletion requires confirmation and permanently removes the session file; the currently active session cannot be deleted. zot swaps the current session file for the selected one and replays the full transcript (including tool calls) into the agent. Sessions remember the model they ended on, so resuming picks up on that exact model even if your global default changed.
 
 ### `/session`
 
-Five ops on the current session. `/session` alone opens a picker; each is also runnable directly.
+`/session` alone opens an action picker showing the current persisted session UUID and its alias, when available. The timeline shows the same identity. UUIDs wrap rather than truncate on narrow terminals. Both views show "no active session" with `--no-session`. Each action is also runnable directly.
 
 - **`/session timeline`**. Replaces the chat area with a read-only timeline of the current system prompt, user and assistant messages, and tool calls. The header shows provider-reported context usage and an estimated split between system prompt, tool definitions, and messages. The split uses a simple byte estimate, so it is directional rather than tokenizer-exact. Use `up` / `down` or `pgup` / `pgdn` to select an event, `tab` / `shift+tab` to inspect its summary, payload, result, schema, and transcript-derived timing, `left` / `right` to scroll detail one line, `home` / `end` to jump within detail, and `/` to search. Available reasoning summaries appear as separate events with Markdown rendering, but the timeline shows saved context only, not a live reasoning stream. Providers may not expose readable reasoning. `ctrl+e` writes a JSON export to `~/Downloads` (falling back to the home directory) with `0600` permissions on platforms that support Unix file modes. Images are represented by MIME type and byte size instead of embedding their data. Press `esc` to return to chat.
+  The Payload tab renders compaction summaries as Markdown. The JSON export retains the raw payload.
+
+- **`/session copy-id`**. Copies the full current session UUID, not its alias, using the local clipboard. The picker also offers "copy session ID". Copying requires an active persisted session and a working clipboard client (macOS `pbcopy`, Linux `wl-copy`/`xclip`/`xsel`, or Windows PowerShell). Clipboard errors are reported, and copying over SSH is not supported. No terminal clipboard fallback is sent.
 - **`/session export [path]`**. Writes the running transcript to a portable `.zotsession` file. Default destination is `~/Downloads/<timestamp>-<session-id>-<prompt-slug>.zotsession`. Pass a path to override; a directory is fine (a dated name is built inside), a bare name gets `.zotsession` appended. The meta's cwd is stripped on the way out so the recipient doesn't see your filesystem layout.
 
   **What's included.** Only the main chat thread of the running session — messages, tool calls, tool results, compactions, and usage. **`/swarm` subagents are NOT included.** Their transcripts, unix-socket inboxes, and per-agent session files are all machine-local; a `.zotsession` is just a chat transcript and has no way to revive a unix socket on another box. If you want the conversation, copy it out of the dashboard manually.
@@ -420,7 +644,11 @@ Each question runs an isolated agent turn against `system + main transcript + si
 /btw does PUT replace the whole resource?
 ```
 
-Inside the overlay: `enter` sends, `esc` cancels an in-flight call (or closes the overlay if idle), `ctrl+c` closes immediately. Use `@` for file references or `!@` to include text file content or supported images. Escape closes an active file picker before cancelling or closing the chat. Side-chat exchanges never touch the transcript and aren't persisted to the session file.
+Inside the overlay: `enter` sends, `esc` cancels an in-flight call (or closes the overlay if idle), `ctrl+c` closes immediately.
+
+The side-chat conversation grows in the same terminal flow as the main chat, without a separate viewport or height limit. Use your terminal's normal scrollback to read earlier output, no mouse setting is required. `pgup` and `pgdn` browse the combined main and side-chat history. Mouse-wheel and trackpad scrolling stay native to the terminal for both conversations. Scrolling also works while a tool confirmation is pending, without answering it. The shared display does not add side-chat exchanges to the main model context or saved transcript.
+
+Use `@` for file references or `!@` to include text file content or supported images. Escape closes an active file picker before cancelling or closing the chat. Side-chat exchanges never touch the transcript and aren't persisted to the session file.
 
 ### `/swarm`
 
@@ -454,7 +682,7 @@ Background subagents that run alongside your main session. Each one is a separat
 | `r` | Remove the selected agent entirely (session + meta gone). |
 | `esc` | Close the dashboard. |
 
-**Inside an agent's transcript** — a chat overlay with an always-on inline composer at the bottom. The conversation flows above it; type and `enter` to send a follow-up. The view auto-follows streaming output and shows an inline spinner with the agent's current activity (`thinking`, `tool: edit_file`, etc.) while it's busy. `esc` returns to the dashboard.
+**Inside an agent's transcript:** a chat overlay with an always-on inline composer at the bottom. The conversation flows above it. Type and `enter` to send a follow-up. The view shows tool calls with their arguments and text results alongside the conversation, including when reopening a saved agent. Tool output is displayed literally, with non-text results represented by type labels. The view auto-follows output and shows an inline spinner with the agent's current activity (`thinking`, `tool: bash`, etc.) while it's busy. Commands remain busy until their tool results arrive. Subprocess agents persist transcript messages as they are appended, rather than waiting for the entire prompt to finish. Older continuous-host event logs may lack tool arguments and results that were not mirrored at the time. `esc` returns to the dashboard.
 
 **Switching the spawn model from inside the editor** — while composing a task in the `n`-prompt, type `/model` on its own line and `enter`. The standard `/model` picker pops up; pick a model, the picker closes, and the editor reopens with your typed task intact and the new model pinned for the spawn.
 
@@ -468,14 +696,29 @@ Background subagents that run alongside your main session. Each one is a separat
 
 **`/session export` does NOT bundle subagents.** A `.zotsession` is just the main chat transcript; per-agent state (session file, unix-socket inbox) is machine-local and doesn't round-trip through a JSONL file. To share what an agent said, copy it out of the transcript view manually.
 
-**Auto-swarm.** With `/settings` -> auto-swarm on, the main agent gets a built-in `swarm_spawn` tool and a system-prompt nudge to use it. It can then fork sub-agents on its own when a request naturally splits into independent parallel work ("implement A and B", "investigate three files"). Each spawn returns the sub-agent id immediately and the main turn keeps going. When every sub-agent the agent spawned in that batch finishes its initial task, zot injects one `[auto-swarm update]` message back into the main chat recapping each agent's status, task, and complete final response. If an agent produced no assistant response, zot includes a truncated transcript tail for diagnostics instead. The main agent then writes a short follow-up summary referencing the agents by id. Off by default; toggle from `/settings`.
+**Auto-swarm.** With `/settings` -> auto-swarm on, the main agent can delegate independent tasks and supervise the resulting agents. Each spawn returns immediately. Every initial task produces its own `[auto-swarm update]` as soon as it finishes or fails, without waiting for other agents. Updates include the recorded final response and any available error or diagnostic transcript tail. Off by default, toggle from `/settings`.
+
+| Model tool | Behavior |
+|---|---|
+| `swarm_spawn` | Start an independent background task. |
+| `swarm_status` | List agents or inspect an exact `agent_id`, including lifecycle status, prompt-level busy state, last event time, latest response, and durable follow-up outcomes. |
+| `swarm_send` | Durably queue a `message` for an exact `agent_id` and return a request id immediately. Supports running, resumed, and stopped agents. |
+| `swarm_cancel` | Cancel the active prompt without killing the daemon, allowing queued work to proceed. |
+| `swarm_kill` | Stop local supervision while preserving state and unsent follow-ups. On a continuous host this detaches without aborting host work, use `swarm_cancel` to abort it. |
+| `swarm_resume` | Resume a stopped or detached agent and dispatch its unsent follow-ups, without repeating its initial task. |
+
+Controls only access agents belonging to the current session (legacy unscoped agents are excluded when a session is active). Manual messages and automated follow-ups share a serial daemon queue. Automated results are matched by request id, so a manual reply cannot complete the wrong request. Each automated follow-up produces its own update with its recorded response, not another turn's latest message.
+
+**Recovery.** Automated follow-ups are saved atomically in a private `queue.json` next to the agent's event log before acceptance and dispatch. Unsent work survives restarts and is dispatched on resume. If work was dispatched but no completion can be recovered from the event log, it is marked `interrupted` and is never automatically replayed. Inspect its transcript and explicitly send a new request if retrying is appropriate. Completed and interrupted outcomes remain visible through `swarm_status`, and undelivered notices are retried on resume. Notification delivery is not transactional with the main chat, so consult status after a crash if a notice was missed or repeated. Manual inbox messages are serialized but are not part of this durable automated queue.
+
+Activity `idle` is only a display hint. Use prompt-level busy state and last event time to investigate a stalled task, then explicitly cancel it or kill and resume its daemon. Zot does not infer failure from elapsed time or silently rerun potentially side-effecting work. Continuous-host agents reconnect after transport loss and reconcile missed completions using stable submission ids. This covers dropped connections, not every possible operating-system suspend or provider failure. These model tools and automatic updates are available in interactive mode.
 
 ### `/settings`
 
 Opens a dialog with every persistent setting. `up`/`down` to navigate, `enter` or `space` to change the selected row, `esc` to close (rows that open a sub-view, like model shortcuts, use `esc` to go back one level first). Changes are written to `$ZOT_HOME/config.json` and take effect on the next turn (no restart needed). Current settings:
 
 - **render images when supported** — draw screenshots / `read`-returned images inline using the terminal's image protocol, or fall back to a text placeholder. Auto-detected from `TERM_PROGRAM`; the toggle overrides the detection. The row is greyed out and forced off on terminals that don't speak any image protocol.
-- **auto-swarm** — let the main agent spawn background sub-agents in parallel via a built-in `swarm_spawn` tool. Off by default. When on, the tool is registered with the running agent, the system prompt gains a short addendum telling the model to delegate independent sub-tasks proactively, and zot watches every sub-agent the main agent spawns. As soon as the last sub-agent in a batch finishes its initial task, an `[auto-swarm update]` message is injected back into the chat with each agent's status / task / transcript tail, so the main agent can summarise the collective outcome. Flipping off mid-session removes the tool from the live agent and strips the addendum on the next turn — the model stops trying to delegate. See `/swarm` for the dashboard that lets you monitor, message, kill, or remove the spawned agents.
+- **auto-swarm**: let the main agent delegate with `swarm_spawn`, inspect with `swarm_status`, queue durable follow-ups with `swarm_send`, and recover agents with `swarm_cancel`, `swarm_kill`, and `swarm_resume`. Off by default. Each task reports its outcome independently. Disabling removes all six tools and strips their system-prompt guidance on the next turn. Already accepted tasks and follow-ups continue. See the auto-swarm section above for recovery behavior.
 - **auto-compact threshold** — choose `off`, `70%`, `80%`, `85%` (default), or `90%` of the model's advertised context window. The selected percentage controls automatic compaction before and after interactive runs and between tool batches during a run, and persists as `auto_compact_threshold`. `off` disables percentage-based triggers but keeps manual `/compact` and automatic recovery from context-window and payload-too-large responses.
 - **jail new sessions by default**: start every new agent with tools confined to its working directory. Off by default. The setting applies to interactive, print, JSON, RPC, and background-agent runs, persists as `jail_by_default`, and immediately updates the current interactive session. `/jail` and `/unjail` remain session-scoped overrides and do not change this default.
 - **PowerShell tool** (Windows only): enable or disable native PowerShell alongside the default tools. Off by default; saved as `powershell_enabled` and applied without restarting. Explicit `--tools` or `--no-tools` takes precedence and disables this toggle for the run. Execution is still blocked while jailed and remains subject to packaged-agent permissions.
@@ -494,13 +737,12 @@ Opens a dialog with every persistent setting. `up`/`down` to navigate, `enter` o
 - **compact transcript rendering**: reduce visual chrome in the chat transcript. Tool calls render as a quiet header plus indented output instead of a bordered box, and sent messages render without padded background bubbles. Off by default. Changes apply immediately and persist to `config.json` as `compact_mode`.
 - **timestamps**: opens a sub-view with an **enabled** on/off toggle, an **interval** selector, and **date display** options. Show stored message times in muted text on existing separator rows, aligned with the tool box's right edge and leaving the same two-column right margin, without adding rows. Off by default, persisted as `chat_timestamps`. Times use the local timezone in `HH:MM` format, with a date on the first timestamp and when the day changes. User messages, completed assistant messages, and tool results are eligible. Missing timestamps and compaction summaries are skipped. Labels that do not fit in a narrow terminal are omitted. Timestamps appear after messages complete, not during streaming, and do not mark unread portions of a long response. Existing session timestamps are reused on resume.
 - **timestamps > date display**: choose **Start of each day** (default) to include `YYYY-MM-DD` on the first timestamp and when the local day changes, or **Every timestamp** to display `YYYY-MM-DD HH:MM` on every shown timestamp. Stored as `chat_timestamp_date` with values `day_start` or `every_message`. Missing or unknown values use `day_start`. This does not change which messages qualify under the interval setting.
-- **timestamps > interval**: minimum minutes since the last selected timestamp, default 0 (every eligible message). The first eligible message and day changes always qualify. Choose every message (0), 1, 5, 10, 15, 30, or 60 minutes in `/settings` > timestamps > interval, or set any nonnegative integer in `chat_timestamp_interval_minutes` in `config.json`. Missing or negative values use 0. Explicitly saved intervals are preserved. All timestamp settings apply immediately to the transcript. They affect only the interactive display, not model input or print/JSON/RPC output.
+- **timestamps > interval**: minimum minutes since the last selected timestamp, default 0 (every eligible message). The first eligible message, day changes, and completed assistant replies without tool calls always qualify, even if a tool result just received a timestamp. Other messages still follow the interval measured from the last selected timestamp. Choose every message (0), 1, 5, 10, 15, 30, or 60 minutes in `/settings` > timestamps > interval, or set any nonnegative integer in `chat_timestamp_interval_minutes` in `config.json`. Missing or negative values use 0. Explicitly saved intervals are preserved. All timestamp settings apply immediately to the transcript. They affect only the interactive display, not model input or print/JSON/RPC output.
 - **collapse tool call rendering**: retain each tool-call header and the last non-empty rendered preview line, hiding the rest of the body. The preview may be an exit status, output line, or truncation summary; failed calls also retain an explicit error indicator. Boxed, flat, and compact layouts are preserved. `ctrl+o` expands the full output. Off by default. Changes apply immediately and persist to `config.json` as `collapse_tool_call`.
+- **show reasoning**: off by default. Shows the latest three wrapped lines of readable reasoning in a compact live preview, updated without answer-text pacing. After completion, the same compact tail remains before the assistant reply. Enable in `/settings`, pass `--show-reasoning`, or set `"show_reasoning": true` in `config.json`. Changes apply immediately and persist. Enabling mid-turn displays subsequent available chunks. Enabling also requests `reasoning.summary: "auto"` on Responses/Codex calls and `thinking.display: "summarized"` on native Anthropic calls with thinking enabled, starting with the next model call and without changing effort. Newer Claude models default to omitting readable thinking even at high effort, so the explicit display request is necessary. An already-running request that did not ask for summaries may remain silent until the next call. Each opted-in model call retains at most 8,192 Unicode characters of readable reasoning as display-only metadata on its assistant message. The tail is saved with the session and restored on resume. Disabling the setting hides both live and saved reasoning without deleting saved tails. This is separate from `/reasoning`, which controls effort. Supported streams are OpenAI-compatible `reasoning_content`, Anthropic thinking, Responses/Codex reasoning summaries, Gemini thought text, and Bedrock Converse reasoning text. Providers may expose only summaries or no readable reasoning at all, especially for simple prompts. The live preview is replaced by the saved tail when the completed reply enters the transcript. Failed or cancelled calls retain a tail only if their partial assistant message is kept. For a useful test, set `/reasoning` to `high` and ask a multi-step problem while watching the response. Continuous-host attached views also show the committed live reasoning tail and restore it on reconnect. Saved tails do not add transcript messages or model context. Older sessions show readable replay summaries when available. Sessions that did not retain readable reasoning cannot reconstruct it. Bedrock signatures and redacted blocks are retained only as replay metadata, never displayed. Plain-text output remains unchanged. JSON/RPC streams require an explicit `--show-reasoning` flag and SDK streams require `sdk.Config{ShowReasoning: true}` to emit `reasoning_delta` events. The saved interactive preference does not opt machine clients in, preserving their default event streams.
 - **show loaded resources at startup**: list the active .zot agent (for `zot run`), loaded `AGENTS.md` paths, extensions, and user-installed skills in compact sections above the transcript. Built-in skills are omitted. Off by default. Changes apply immediately and persist to `config.json` as `show_instructions_at_startup`.
 - **TUI settings**: opens a sub-view for input layout and status placement. **Input style** can be `plain` (default prompt line), `lines` (separator lines above and below the input), or `block` (a user-bubble-style input block). **Status position** places model, usage, and working-directory information above or below the input. **Working spinner position** places the busy spinner above or below the input. Changes apply immediately and persist to `config.json` as `tui_input_style`, `tui_status_position`, and `tui_working_position` (`above_input` or `below_input` for the position fields).
-- **TUI settings > click to position cursor**: off by default, saved as `tui_click_to_position`, and applied immediately. A stationary left click in the main input positions its cursor, including wrapped lines and Unicode text. Click-drag selects visible chat or input text without moving the editor cursor. Selected text stays highlighted after release and is not copied automatically. Press `ctrl+c` to copy explicitly without clearing the selection. `ctrl+shift+c` or `cmd+c` also works if your terminal forwards the chord to zot instead of consuming it. Display updates pause until the selection is dismissed so streaming cannot move the selected text, but the agent continues working. Press `esc` to dismiss the selection without cancelling a running turn. A new click, typing, scrolling, resizing, or disabling the setting also clears it. The wheel browses zot's transcript. Mouse input is ignored while a dialog owns input. Requires SGR button-motion reporting, supported by terminals such as Windows Terminal, iTerm2, Ghostty, and VS Code's integrated terminal on their supported operating systems.
-
-  Clipboard copy uses `pbcopy` on macOS, PowerShell on Windows, or `wl-copy`, `xclip`, or `xsel` on Linux. Over SSH, or when local copying fails, zot sends an OSC 52 clipboard request instead. Your terminal or multiplexer must allow it, and zot cannot verify that request succeeded. Selection is limited to the current visible text, excludes inline images, and copies displayed line breaks rather than reconstructing unwrapped source text. Dragging does not auto-scroll or support word selection by double-click. This is zot-managed selection, not native terminal selection. Many terminals still allow Shift-drag for native selection, including scrollback, but the bypass depends on the terminal. Disable the setting to restore all native mouse behavior.
+- **Mouse behavior**: mouse-wheel scrolling, trackpad scrolling, text selection, and copying use the terminal's native behavior. Zot does not enable mouse reporting. The former click-to-position setting has been removed from the settings menu. Existing `tui_click_to_position` values in `config.json` are ignored.
 - **reasoning level**: choose reasoning for supported models: off, minimum, low, medium, high, xhigh, or max. The `max` tier is opt-in and sent natively to GPT-5.6 and adaptive-thinking Claude models; unsupported backends clamp it to their highest accepted effort. The change is persisted to `config.json` and applied to the next model call. Use `/reasoning` to open this selector directly. The selector only shows distinct levels supported by the active model; models without reasoning support only offer `off`.
 - **color theme** — choose the built-in auto/dark/light theme or any JSON theme discovered under `$ZOT_HOME/themes` or a loaded extension. Theme files can override any subset of UI colors, syntax colors, and spinner frames/messages. Changes apply immediately; if a selected theme file is deleted, zot resets to auto. See [docs/themes.md](docs/themes.md).
 - **model shortcuts** — opens a sub-view with nine slots (`model 1` ... `model 9`). `enter` on a slot opens the same `/model` selector and binds the chosen provider/model to that slot; `backspace` clears a slot. Once assigned, press `Ctrl+1` ... `Ctrl+9` from the editor to switch the active model instantly (the same cross-provider swap `/model` performs, transcript and cost carried over). Assigning a shortcut does not change the current model. Shortcuts are skipped while a turn is running.
@@ -521,17 +763,35 @@ Sends the current transcript through the model with a structured summarization p
 
 In interactive mode, zot also auto-compacts during long-running tasks. After a tool batch finishes and its results are appended, the agent checks the latest context usage before the next model request. If usage reaches the configured threshold, it condenses history and continues the same task with the summary and recent messages. It also checks before a new user request and after a successful run finishes.
 
+For locally executed interactive sessions, the status bar shows `compactions: N` for successful compactions, with nonzero recovery and failure counts appended, for example `compactions: 4, 1 side fallback, 1 failed`. A side fallback counts an in-place compaction that switched to a side request, whether that request succeeded or failed. Explicit side mode and successful in-place retries do not increment the fallback count. Terminal failures do not increment the successful count. Timeouts count as failures, but cancellation does not.
+
+These counts include manual and automatic compactions since the latest user request began, including pre-request compaction and context-overflow recovery. They remain visible after the response finishes and reset together when the next request starts. Queued input resets them only when it enters the conversation. The whole label is hidden when all counts are zero. Counts are display-only, are not restored from saved sessions, and are not currently synchronized to attached continuous-host views.
+
+Direct core users can call `Agent.CompactWithStats` to inspect `CompactionStats.SideFallback` without changing the existing `Agent.Compact` API.
+
 Choose `off`, `70%`, `80%`, `85%` (default), or `90%` under `/settings` → **auto-compact threshold**. You'll see `condensing history, esc to cancel` above the status bar and an `(auto)` tag next to the context percentage. Prompts entered during compaction are queued for the next response. `esc` cancels compaction and the active run without replacing the transcript. A failed compaction also stops the run and surfaces an error. Checks use the latest provider-reported input usage, so newly added tool output may not be reflected until the next response. Turning the percentage trigger off does not disable automatic compaction and retry after a context-window or payload-too-large response.
 
 ### `/jail`
 
 Enforces a sandbox rooted at the cwd shown in the status bar. `read`, `write`, and `edit` resolve their target path (including through symlinks) and refuse anything outside the sandbox. `bash` refuses obvious escape patterns (`sudo`, `rm -rf /`, leading `cd /`, `cd ..`, `cd ~`, `chmod -R`, `dd of=/`, and similar) and rejects shell arguments or redirections that point outside the sandbox. The status bar shows `jailed, ~/your/cwd` while active. Enable **jail new sessions by default** in `/settings` to persist this behavior across launches; `/unjail` then unlocks only the current session.
 
+As a read-only exception, `read` and `glob` can access the directories of loaded, enabled extensions, including explicit `--ext` paths and skill-only bundles. This lets skills read bundled reference files while jailed. Symlinked installations are supported, but links inside an extension cannot grant access outside the allowed roots. Reloading extensions refreshes these grants. Packaged-agent filesystem read permissions still apply. This exception does not relax `write`, `edit`, or `bash` checks, and does not authorize running bundled scripts outside the jail.
+
 This is a guardrail against accidents, not a hard security boundary. If you need real isolation, run zot under docker or a proper sandbox.
 
 ## Sessions
 
 Every interactive or print/json run (unless `--no-session`) writes a JSONL transcript under `$ZOT_HOME/sessions/<cwd-hash>/`. Resume any of them with `--continue`, `--resume`, `--session <path>`, or interactively via `/sessions` inside the TUI. In interactive mode, `/new` persists the current conversation and starts an empty session while preserving the working directory, model, tools, extensions, and runtime settings. It does not make a model call, and the previous conversation remains available through `/sessions`. `/new` is hidden from autocomplete and `/help` with `--no-session`, and invoking it directly reports that sessions are disabled. Empty sessions (the user exited without prompting) are deleted on close so the list stays tidy.
+
+### Readable session names
+
+New sessions in the local session store receive aliases such as `chatty-lake`. Resume one with `zot -s chatty-lake`, or start a session with a chosen alias using `zot -s my_session`. The long form is `--session-name`. Aliases are case-insensitive and normalized to lowercase, start with an ASCII letter or digit, and contain at most 64 ASCII letters, digits, hyphens, or underscores. Names are unique within the current working directory and named-agent session namespace, not across all directories.
+
+UUIDs remain the internal identity. `/sessions` displays aliases separately from editable titles, and renaming a title does not change the alias. Forks and imports receive fresh aliases. Existing transcripts remain readable without migration. Explicit `--session PATH` files keep their existing path-based behavior and do not automatically receive aliases. Empty sessions, including explicitly named ones, are still removed on close.
+
+A second writer to an aliased transcript is rejected, whether opened by name, path, or the picker. Writer locks are released when zot closes or exits, including after a crash. Small `.lock` sidecar files remain intentionally and must not be removed while zot is running. These locks coordinate cooperating zot processes on local filesystems, not arbitrary external editors or older zot versions. Read-only session inspection and export remain available during execution.
+
+`--session-name` cannot be combined with `--session`, `--continue`, `--resume`, or `--no-session`. Naming through this flag is not available in RPC mode or on a continuous host, whose conversations retain their separate title API.
 
 Use `zot sessions prune` outside the TUI to find sessions whose recorded working directories no longer exist. The command groups sessions by directory, shows the number and human-readable total size of stored sessions, lets you select groups, and requires confirmation before permanently deleting files. It preserves sessions when a directory check fails with an error other than "not found" and rechecks each selected directory immediately before deletion. A deleted directory and a path hidden by some unmounted filesystems are indistinguishable, so review the selection and ensure remote filesystems are mounted before deleting missing-directory groups.
 
@@ -560,7 +820,7 @@ Use `/login` to store API keys or subscription credentials. `/model` only shows 
 
 ## Models
 
-`--list-models` or the `/model` picker shows the full catalog across all built-in providers. Three sources:
+`--list-models` shows the catalog across providers. The `/model` picker and `--list-models-json` only list models from currently available providers. The filtering settings below apply to both listings and the pickers. Three sources:
 
 - **Catalog**: models baked into zot, covering Claude, GPT/Codex, Gemini/Gemma, Kimi/Moonshot, DeepSeek, Groq-hosted Llama/Gemma/Compound, OpenRouter-routed models, Bedrock model ids, Vertex model ids, Azure OpenAI deployments, Copilot models, and other provider-specific catalog entries.
 - **Live**: IDs discovered from the provider using your stored credentials — usually `GET /v1/models`, or provider-specific listing APIs for Amazon Bedrock (see [Amazon Bedrock](#amazon-bedrock)). Cached for 6h in `$ZOT_HOME/models-cache.json` and refreshed in the background on startup.
@@ -568,15 +828,35 @@ Use `/login` to store API keys or subscription credentials. `/model` only shows 
 
 The context meter in the status line uses the model's advertised context window to show how much of it your last turn consumed.
 
+### Model visibility and disabled providers
+
+To reduce the model lists, add these optional settings to `$ZOT_HOME/config.json`:
+
+```json
+{
+  "disabled_providers": ["google-vertex"],
+  "hide_speculative_models": true
+}
+```
+
+Both default to off (an empty provider list and `false`). They apply to `/model`, the rescue picker, shortcut assignment, continuous-agent model discovery, `--list-models`, and `--list-models-json`.
+
+- `disabled_providers` blocks the named providers, including custom and local providers. zot skips their credential resolution and model discovery, even when credentials come from environment variables or external files such as gcloud ADC. Supported provider aliases are accepted. Explicit `--provider`, saved selections, and existing shortcuts cannot bypass the setting and return a clear error. Saved selections and credentials are not deleted. To use a disabled saved provider again, remove it from this list or select an enabled provider with `--provider`.
+- `hide_speculative_models` only hides entries still marked speculative after catalog merging. Explicit `--model`, saved selections, and existing shortcuts remain usable. A model confirmed by live discovery becomes visible again. The underlying catalog and model metadata are unchanged.
+
+These settings do not cancel an already running turn or revoke credentials held by an existing client. Restart zot after changing provider policy to ensure existing clients are replaced. There are no `/settings` controls or per-model hiding options yet.
+
 ### Model fallback (rescue)
 
 When a turn fails because of a recoverable provider error — expired token (`401`), permission denied (`403`), rate limit (`429`), provider outage (`502`/`503`/`504`), or a transient network failure — zot opens a **rescue** picker over the chat instead of just painting a red banner.
 
-The picker is the same vertical list / fuzzy filter UI as `/model`, but it only shows models from providers you're currently logged in to (env vars, `auth.json`, Kimi CLI fallback, ollama). The failed model is excluded. Press `↑`/`↓` to choose, `enter` to retry the **same prompt** on the new model, `esc` to dismiss.
+The first action, **Retry current model**, resumes the existing turn without writing another user message. It keeps the active model, credentials, custom endpoint, original image attachments, and completed tool results. It is available even when no alternative models are configured. Partial output stays in history, and zot does not automatically re-execute completed tools. If the request fails again, the picker reopens.
+
+Below that action, the picker has the same vertical list / fuzzy filter UI as `/model`, showing alternative models from providers you're currently logged in to (env vars, `auth.json`, Kimi CLI fallback, ollama). The failed model is excluded from this alternative list. Press `↑`/`↓` to choose, `enter` to retry or switch models, and `esc` to dismiss. Typing filters alternatives and selects the first match.
 
 Before the actual provider request fires, the OpenAI / Anthropic / Kimi / DeepSeek / Google / OpenAI-Codex clients also do up to two silent retries with short backoff (250ms, 750ms) on `502`/`503`/`504` and connection-reset / EOF-before-headers errors. Most edge-proxy blips disappear without you ever seeing the rescue picker.
 
-A rescue retry always **drops launch-time `--api-key` and `--base-url`** before rebuilding the agent. Those overrides are usually the reason the rescue triggered (bad key, typo'd base URL, corporate gateway only valid for the originally-picked provider), so the retry re-resolves credentials from env vars / `auth.json` / provider defaults instead. Use `/model` if you want overrides to stick.
+Choosing an **alternative model** retries the saved prompt and **drops launch-time `--api-key` and `--base-url`** before rebuilding the agent. Those overrides can be the reason rescue triggered (bad key, typo'd base URL, corporate gateway only valid for the originally picked provider), so switching models re-resolves credentials from env vars / `auth.json` / provider defaults instead. **Retry current model** does not rebuild the client and preserves those overrides. Use `/model` if you want overrides to stick when switching models.
 
 No configuration is required — the candidate list is built dynamically from your active credentials. Bad-request / context-length / serialization errors are NOT routed to the rescue picker, because switching models won't fix them; those still surface as a normal error.
 
@@ -613,7 +893,7 @@ User-defined models show `source: user` in `--list-models` and take precedence o
 
 #### Custom providers
 
-A top-level provider key that is not a built-in id defines a custom provider. Give it a provider-level `baseUrl` and an `api` wire format (`openai` for OpenAI-compatible Chat Completions, the default, `openai-responses` for the OpenAI Responses API, or `anthropic` for the Anthropic Messages API). A model-level `baseUrl` overrides the provider-level one for that model; an unknown `api` value falls back to `openai` with a warning.
+A top-level provider key that is not a built-in id defines a custom provider. Give it a provider-level `baseUrl` and an `api` wire format (`openai` for OpenAI-compatible Chat Completions, the default, `openai-responses` for the OpenAI Responses API, `anthropic` for the Anthropic Messages API, or `google` for the native Gemini API). A model-level `baseUrl` overrides the provider-level one for that model. An unknown `api` value falls back to `openai` with a warning.
 
 ```json
 {
@@ -653,6 +933,22 @@ The provider IDs in `models.json` and `auth.json` must match. Then select the cu
 zot --provider my-company --model company-llm-v2
 ```
 
+For a native Gemini-compatible endpoint, use `"api": "google"`. Set `baseUrl` to the API root, without `/v1beta` or `/models`. zot appends `/v1beta/models/<id>:streamGenerateContent` and sends the custom provider's key in `x-goog-api-key`. Thought text and Gemini thinking settings use the native protocol. Credentials and model metadata remain separate from the built-in `google` provider.
+
+```json
+{
+  "providers": {
+    "my-gemini": {
+      "baseUrl": "https://gemini.example.com",
+      "api": "google",
+      "discover": true
+    }
+  }
+}
+```
+
+Use `MY_GEMINI_API_KEY`, `/login my-gemini`, or a matching `additional_api_key_creds` entry to configure its key. Static models can also be listed in `models`, with `"reasoning": true` for thinking-capable models.
+
 When no provider is selected (`--provider` absent, no `provider` in `config.json`), zot falls back to any provider with stored or environment credentials instead of showing a login error; custom providers join that scan after the built-ins in sorted name order, so plain `zot` lands on a credentialed custom provider. The interactive TUI saves that choice to `config.json` so the next launch starts there directly; print and JSON runs leave `config.json` untouched. `"auth": "none"` providers are never auto-selected, and an explicit `--provider` or a provider saved in `config.json` is always respected. A saved provider zot does not recognize (a typo, or one removed from `models.json`) is repaired to the first credentialed provider and persisted.
 
 ##### Live model discovery for custom providers
@@ -670,7 +966,9 @@ Set `"discover": true` on a custom provider to list its models from the OpenAI-c
 }
 ```
 
-zot queries `<baseUrl>/models` (or `<baseUrl>/v1/models` when the base has no version segment) with a 3 second timeout: in the background at startup, when `/model` opens, and when launching with a discovered model that is not yet in the catalog. The stored or environment API key is sent as a bearer token when present, unless the provider sets `"auth": "none"`; a missing key is not an error. Discovered IDs get a conservative 32K context and 4K output default, and IDs containing `embed` are skipped. Entries in the provider's `models` array override discovered metadata for the same ID. The list stays in memory only, failed refreshes keep the previous snapshot, and `/model` reports the error. Background refresh never executes `api_key_command`.
+For non-Google wire formats, zot queries `<baseUrl>/models` (or `<baseUrl>/v1/models` when the base has no version segment) with a 3 second timeout: in the background at startup, when `/model` opens, and when launching with a discovered model that is not yet in the catalog. The stored or environment API key is sent as a bearer token when present, unless the provider sets `"auth": "none"`; a missing key is not an error. Discovered IDs get a conservative 32K context and 4K output default, and IDs containing `embed` are skipped. Entries in the provider's `models` array override discovered metadata for the same ID. The list stays in memory only, failed refreshes keep the previous snapshot, and `/model` reports the error. Background refresh never executes `api_key_command`.
+
+For `"api": "google"`, discovery queries `<baseUrl>/v1beta/models` with the same refresh timing and credential rules, using `x-goog-api-key` rather than bearer authentication. It follows pagination, reads the reported input and output token limits, and includes models advertising `generateContent` or `streamGenerateContent`, including custom model names. Gemini 2.5 and 3 family IDs enable reasoning automatically. Use static model metadata to enable reasoning for other thinking-capable IDs.
 
 ### Kimi Code
 
@@ -774,13 +1072,23 @@ Reasoning levels (`--reasoning off|minimum|low|medium|high|xhigh|max`, also conf
 
 Claude Opus 5.5 is available through Anthropic (`--provider anthropic --model claude-opus-5-5`) and GitHub Copilot (`--provider github-copilot --model claude-opus-5.5`, subject to account availability). Both entries support a 1,000,000-token context window and up to 128,000 output tokens. Adaptive thinking is always on, with `low`, `medium`, `high`, `xhigh`, and `max` effort levels. The default, `off`, and `minimum` requests use `low` instead. The reasoning selector omits unsupported levels. Catalog prices per million tokens are $4 input, $20 output, $0.20 cache reads, and $5 cache writes. Copilot billing remains governed by your plan.
 
-Claude Sonnet 5.5 is available through Anthropic (`--provider anthropic --model claude-sonnet-5-5`). It supports a 1,000,000-token context window and up to 128,000 output tokens. Adaptive thinking is always on with the same `low` through `max` effort levels as Opus 5.5, and `off` or `minimum` requests use `low`. Temperature is not sent. Catalog prices per million tokens are $2 input, $10 output, $0.20 cache reads, and $2.50 cache writes.
+Copilot's dollar display is an API-equivalent estimate, not a GitHub invoice or remaining quota. Its built-in token prices are sourced from the `github-copilot` catalog at [models.dev](https://models.dev/api.json), including cache prices and supported long-context tiers. Prices are bundled with zot, not fetched automatically at runtime. Sonnet 5 uses $2 input, $10 output, $0.20 cache reads, and $2.50 cache writes per million tokens. Previously recorded session costs are not recalculated when catalog prices change.
+
+Claude Sonnet 5.5 is the default for direct Anthropic when no model is selected (`--provider anthropic --model claude-sonnet-5-5`). It supports a 1,000,000-token context window and up to 128,000 output tokens. Adaptive thinking is always on with the same `low` through `max` effort levels as Opus 5.5, and `off` or `minimum` requests use `low`. Temperature is not sent. Catalog prices per million tokens are $2 input, $10 output, $0.20 cache reads, and $2.50 cache writes.
+
+The direct Anthropic catalog omits retired Opus 4/4.1, Sonnet 4, Sonnet 3.5/3.7, Haiku 3.5, and Opus 3 entries. A saved selection of a removed model follows the normal recovery path: zot warns, selects Sonnet 5.5, and repairs the saved model. An unavailable explicit `--model` selection also falls back with a warning, but does not overwrite the saved selection. Sonnet 4.5 is still explicitly selectable, but is no longer the default. Anthropic schedules its retirement for November 30, 2026. Partner-provider catalogs and defaults are unchanged because their retirement schedules can differ. See [Anthropic model deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations).
+
+Claude Haiku 5.5 is available directly through Anthropic (`--provider anthropic --model claude-haiku-5-5`) with a 1,000,000-token context window and up to 128,000 output tokens. It supports adaptive thinking from `low` through `max`, while `off` explicitly disables thinking. Temperature is not sent. Catalog prices per million tokens are $0.10 input, $0.50 output, $0.01 cache reads, and $0.125 cache writes. Above 100,000 input tokens, these rates become $0.50, $2.50, $0.05, and $0.625 respectively.
 
 On Amazon Bedrock, Claude Sonnet 5.5 (`anthropic.claude-sonnet-5-5`) has `us.`, `eu.`, and `global.` inference profiles. Claude Haiku 5.5 (`anthropic.claude-haiku-5-5`) also has `au.` and `jp.` profiles. Bare IDs are selection aliases, not in-region Converse endpoints. Zot automatically selects US profiles in US commercial and Canadian regions, EU profiles in European regions, and Haiku's AU/JP profiles in Sydney/Melbourne and Tokyo/Osaka respectively. In other regions, select an explicit supported inference profile. Zot does not automatically fall back to `global.`, which permits worldwide routing. Both models support a 1,000,000-token context window and up to 128,000 output tokens. Sonnet 5.5 follows the same always-on adaptive thinking rules as above. Haiku 5.5 uses adaptive thinking with `low` through `max` effort, and `off` disables thinking. Catalog prices per million tokens are $2 input, $10 output, $0.10 cache reads, and $2.50 cache writes for Sonnet 5.5. For Haiku 5.5 they are $0.10 input, $0.50 output, $0.01 cache reads, and $0.125 cache writes. Bedrock Opus 5.5 is priced at $4 input, $20 output, $0.20 cache reads, and $5 cache writes. Cache-write prices reflect zot's default 5-minute cache checkpoints, not the higher-priced 1-hour option. Profile availability remains subject to AWS region and account access.
 
 GPT-6 Sol and GPT-6 Luna are available through OpenAI API keys, OpenAI Codex subscriptions, and GitHub Copilot. Select `gpt-6-sol` or `gpt-6-luna` with `--provider openai`, `openai-responses`, `openai-codex`, or `github-copilot`. Both use the Responses API, support up to 128,000 output tokens, and expose `low` through `max` reasoning. OpenAI and Codex entries use a 272,000-token context window, while Copilot entries use 1,000,000 tokens. Access through subscription providers depends on account availability and organization policy.
 
-GPT-6.1 Sol (`gpt-6.1-sol`) is available with `--provider openai`, `openai-responses`, or `openai-codex`, subject to account access. It uses the Responses API and supports `low` through `max` reasoning. Zot currently uses a 272,000-token context window and 128,000-token output limit for this model. It is not included in the GitHub Copilot catalog.
+GPT-6.1 Sol (`gpt-6.1-sol`) is available with `--provider openai`, `openai-responses`, `openai-codex`, or `github-copilot`, subject to account access and Copilot model policy. It uses the Responses API and supports `low` through `max` reasoning. The context window is 272,000 tokens for API-key providers, 500,000 tokens for Codex, and 1,050,000 tokens for Copilot, with a 128,000-token output limit. Copilot's `/model` picker shows it only when the account's model listing enables it.
+
+GPT-6.1 Terra (`gpt-6.1-terra`) is available with `--provider openai`, `openai-responses`, `openai-codex`, `azure-openai-responses`, or `github-copilot`, subject to account, deployment, and Copilot model policy access. It uses the Responses API with a 272,000-token context window for API-key providers, 500,000 for Codex, and 1,050,000 for Copilot, and a 128,000-token output limit. Copilot's `/model` picker shows it only when enabled in the account's model listing. It supports `off` (sent as reasoning effort `none`) and `low` through `max`. Catalog prices per million tokens are $1 input, $5 output, $0.05 cache reads, and $1.25 cache writes. Above 272,000 input tokens, these rates become $2, $7.50, $0.10, and $2.50 respectively.
+
+GPT-5.6 catalog prices for OpenAI, Codex, and Azure are $0.20 input / $1.20 output for Luna, $4 / $20 for Sol, and $2 / $12 for Terra per million tokens. Cache-read and cache-write rates are respectively $0.02 / $0.25, $0.40 / $5, and $0.20 / $2.50. Above 272,000 input tokens, input and cache rates double and output rates increase by 50%. Subscription-provider costs are API-equivalent estimates, not invoices. Previously recorded session costs are not recalculated.
 
 You can add additional Gemini model IDs to `models.json` under the `google` provider.
 
@@ -1002,6 +1310,15 @@ process. `/model` reports discovery failures without blocking other providers.
 Use `/logout lmstudio` to remove the connection and stop discovery.
 Background refresh never executes API-key commands.
 
+Some local OpenAI-compatible endpoints reject PNG or WebP images with HTTP 400
+and the message `'url' field must be a base64 encoded image`. For this specific
+rejection, zot retries once after converting decodable PNG/WebP images to JPEG.
+This also applies to images replayed from existing sessions. The saved images
+remain unchanged. The fallback is lossy, preserves dimensions, and composites
+transparency onto white. Conversion is limited to 32 MiB of source bytes and
+25 million pixels per image. Other errors are returned normally, and this does
+not add support for HEIC, JPEG 2000, or JPEG XL.
+
 ### Local models with llama.cpp router mode
 
 zot can connect to a recent [llama.cpp](https://github.com/ggml-org/llama.cpp) router, manage its GGUF files, and use loaded models through the router's OpenAI-compatible inference API. This is separate from Ollama. An Ollama server normally listens on port `11434` and should use zot's `ollama` provider instead.
@@ -1106,7 +1423,9 @@ Reporting is limited to the interactive client and work submitted there. It does
 
 ## Inline images
 
-When a tool returns an image (for example `read` on a PNG), zot renders it inline on terminals that support it: **Ghostty**, **Kitty**, **iTerm2**, **WezTerm**. On other terminals you see a text placeholder with MIME type, pixel dimensions, and byte size. Control with the `ZOT_INLINE_IMAGES` env var:
+Pasted clipboard images show a thumbnail above the main chat editor before sending, and image attachments also appear as larger thumbnails in sent user messages, outside the text bubble background. Delete an image's `[clipboard image #N]` marker to remove it from the prompt and hide its preview. Previews are bounded to leave room for the editor and chat. If all attachments cannot fit, a count of hidden previews is shown. Dialogs hide editor previews.
+
+Tool images (for example `read` on a PNG) also render inline. Automatic rendering supports **Ghostty**, **Kitty**, and **WezTerm**. Unsupported terminals and disabled inline rendering use text metadata instead. **iTerm2** defaults to text because its image protocol is unreliable with zot's redraw behavior, but can be forced. Both clipboard previews and sent images respect the inline-image setting in `/settings` and the `ZOT_INLINE_IMAGES` env var:
 
 | Value | Effect |
 |---|---|
@@ -1192,7 +1511,7 @@ You can keep typing while the agent is working. Pressing `enter` during a turn q
 
 To recover the most recently queued message back into the editor (to tweak it before it runs), press `Option+↑`. In VS Code's integrated terminal that chord doesn't survive xterm.js's macOS key handling — use `Option+Shift+↑` there. zot's hint line under the sliding-in queue adapts automatically based on `$TERM_PROGRAM`.
 
-Slash commands also work while the agent is busy. Non-destructive ones (`/help`, `/jump`, `/btw`, `/sessions`, `/skills`, `/reasoning`, `/settings`, `/jail`, `/unjail`, `/exit`) take effect immediately. Destructive ones (`/new`, `/clear`, `/compact`, `/login`, `/logout`, `/model`, `/reload-ext`) cancel the active turn first and then run.
+Slash commands also work while the agent is busy. Non-destructive ones (`/help`, `/jump`, `/btw`, `/sessions`, `/skills`, `/reasoning`, `/settings`, `/jail`, `/unjail`, `/exit`) take effect immediately. Destructive ones (`/new`, `/clear`, `/compact`, `/login`, `/logout`, `/model`, `/mcp reload`, `/reload-ext`) cancel the active turn first and then run.
 
 
 ## Keys (interactive mode)
@@ -1204,14 +1523,16 @@ Slash commands also work while the agent is busy. Non-destructive ones (`/help`,
 | `enter` | Submit (queued if the agent is busy). |
 | `alt+enter` | Newline. |
 | `tab` | Complete the selected slash command. |
-| `esc` | Dismiss a retained mouse selection first. Otherwise, cancel the current turn (while busy), or clear input (while idle). |
-| `ctrl+c` | Copy a retained mouse selection without clearing it. Otherwise, clear the input and queue (while idle) or arm the exit hint (while busy). Press again within 2s to exit when no selection is retained. Use `esc` to dismiss a selection first, or cancel a running turn when none is selected. |
+| `esc` | Cancel the current turn (while busy), or clear input (while idle). |
+| `ctrl+c` | Clear the input and queue (while idle) or arm the exit hint (while busy). Press again within 2s to exit. Use `esc` to cancel a running turn. |
 | `ctrl+d` | Exit on empty input. |
 | `ctrl+l` | Redraw the screen. |
 | `ctrl+v` | Paste clipboard text into the focused chat, side chat, dialog, filter, or credential input. In the main chat, image clipboard content is normalized to PNG and attached to the next prompt on macOS, Windows, Linux Wayland with `wl-paste`, and Linux X11 with `xclip`. Linux text paste also supports `xsel`; terminal-native bracketed text paste remains available without clipboard commands. |
 | `ctrl+o` | Expand or collapse long tool results (read, write, edit, bash, glob outputs over ~12 lines). |
 | `ctrl+1` ... `ctrl+9` | Switch to the model bound to that quick-model slot (configured in `/settings` -> model shortcuts). No-op while a turn is running. |
 | `@` | Open the file picker. Browse files and directories in the working directory. |
+
+On Linux, image paste tries Wayland before X11 when both display variables are set. If all available image clipboard backends fail, the error includes each backend's diagnostic. Successful fallback does not display a warning.
 
 ### File picker (`@`)
 
@@ -1250,6 +1571,16 @@ In the main chat, image prompts (clipboard or `!@` selections) can be queued dur
 | `pgup`, `pgdn` | Scroll one page up or down. |
 | `up`, `down` (editor empty, not browsing prompt history) | Scroll three lines up or down. This is how the mouse wheel reaches the scroll logic on most terminals. |
 
+## MCP servers
+
+MCP tool support is built into zot. Add servers to `$ZOT_HOME/mcp.json` or the project's `.zot/mcp.json`, then start zot. Stdio, streamable HTTP, and legacy SSE are supported. Servers can provide tools and resources, such as files or documentation the model can read. Tools load through `mcp__search_tools` by default, avoiding large tool-schema payloads on every model request.
+
+Interactive startup discovers MCP servers in the background without waiting for network connections. `/mcp` shows connection progress per server. Tools apply at the next prompt boundary. If discovery is still pending, that prompt waits within the connection deadlines, and cancelling the prompt stops only its wait. Non-interactive modes keep blocking discovery before their first prompt.
+
+Run `/mcp` to manage servers in the TUI: press `a` to add one through a guided wizard, `l` to sign in to an OAuth server, `e` to enable or disable, `x` to change exposure, `t` to browse tools, `d` to remove, and `r` to reload all servers. Dropped connections reconnect on the next call, and tool-list changes apply without a reload. Use `/mcp reload` after editing configuration files by hand. MCP reloads independently of extensions. `--no-mcp` disables MCP loading for one run. Only load trusted project configurations, since discovery can launch server processes before the first prompt and jail mode does not confine them. Existing installations of the `mcp` bridge extension take precedence over built-in support.
+
+See [docs/mcp.md](docs/mcp.md) for configuration, authentication headers, exposure settings, migration, and current limitations.
+
 ## Extensions
 
 zot can be extended in any language via a subprocess + JSON-RPC protocol. Extensions can register slash commands, expose tools to the model, intercept tool calls (block or rewrite args), gate whole turns before the model is called, and rewrite the assistant's visible text before it reaches the user. None are installed by default; opt in explicitly. Hot-reload any time with `/reload-ext`.
@@ -1276,7 +1607,11 @@ For development, point `zot --ext <path>` at a working directory and skip the in
 
 ### Updating extensions
 
-`zot update` refreshes the zot binary **and** every installed extension that lives in a git checkout. Per-extension behaviour:
+`zot ext update` refreshes global extensions under `$ZOT_HOME/extensions/` that live in git checkouts, without updating the zot binary. It also works with development builds. Project-local extensions are not updated.
+
+`zot update` also refreshes these extensions after installing the binary or when zot is already up to date. `zot update --check` installs nothing and does not update extensions. If the binary update fails, extensions are not updated.
+
+Both commands use the same per-extension behaviour:
 
 - Disabled extensions are skipped.
 - Extensions without a `.git/` directory (installed by `zot ext install ./local-path`) are skipped — there is no remote to pull from.
@@ -1303,7 +1638,13 @@ By default zot loads built-in skills plus user-installed skills from:
 - `./.claude/skills/<name>/SKILL.md`, `~/.claude/skills/<name>/SKILL.md` (Claude-compatible layout)
 - `./.agents/skills/<name>/SKILL.md`, `~/.agents/skills/<name>/SKILL.md` (agent-compatible layout)
 
-See [docs/skills.md](docs/skills.md) for the frontmatter fields, authoring tips, and example skills under `examples/skills/`.
+Discovery skips hidden subdirectories such as `.trash`. To omit a directory
+such as Claude desktop's synced snapshots, set `"skill_exclude":
+["~/.claude/skills/synced"]` in `$ZOT_HOME/config.json`. Exclusions also apply to
+symlink aliases, the skill picker, and pins. Discovery precedence is unchanged.
+Startup diagnostics stay above the conversation instead of hiding new replies.
+
+See [docs/skills.md](docs/skills.md) for exclusion rules, frontmatter fields, authoring tips, and example skills under `examples/skills/`.
 
 ## Telegram bot (bridge)
 

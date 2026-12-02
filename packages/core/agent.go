@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +24,18 @@ type Agent struct {
 	Reasoning   string
 	Temperature *float32
 
+	// CompactionPrompt replaces the built-in summary template when nonblank.
+	// Configure before use. It applies to both Compact and Summarize.
+	CompactionPrompt string
+
+	// CompactionInstructions are appended to the selected summary template.
+	// Configure before use. They apply to both Compact and Summarize.
+	CompactionInstructions string
+
+	// CompactionMode selects "side" (the default) or "in_place".
+	// Configure before use. In-place summaries preserve the request prefix.
+	CompactionMode string
+
 	// MaxTokens caps the model's output tokens per turn. Zero leaves
 	// the field unset on the provider request, letting each provider
 	// apply its own default (which can be conservative, e.g. Bedrock
@@ -34,6 +47,10 @@ type Agent struct {
 	// SessionID is the zot conversation id, forwarded to providers that
 	// support sticky routing. Empty means omitted.
 	SessionID string
+
+	// SessionAlias is the persisted conversation's readable lookup name, if any.
+	// It is host metadata and is not forwarded to providers.
+	SessionAlias string
 
 	// MaxToolCalls caps provider-executed server-tool calls per turn.
 	// Zero leaves the field unset.
@@ -52,16 +69,31 @@ type Agent struct {
 	// precedence over BeforeToolExecute, retaining the legacy hook for embedders.
 	BeforeToolExecuteContext func(context.Context, provider.ToolCallBlock) (bool, string, json.RawMessage)
 
+	// NestedToolExecutor optionally wraps runtime calls after recursion and
+	// exposure checks. execute runs the normal tool path with the supplied
+	// context and effective call. Nil preserves ordinary nested execution.
+	NestedToolExecutor func(ctx context.Context, parent, call provider.ToolCallBlock, tool Tool, execute func(context.Context, provider.ToolCallBlock) ToolResult) ToolResult
+
 	// BeforeStart replaces the complete system prompt once per runtime session
 	// or explicit prompt/model reset, before any turn starts. It is not called
 	// for ordinary follow-up messages or tool-loop steps.
 	BeforeStart func(context.Context, string) string
+
+	// BeforeRequest transforms the outgoing logical request immediately
+	// before Stream. Purpose is chat, compaction_side or compaction_in_place.
+	// Use ReplaceRequestSegments to preserve shared transcript storage.
+	// Errors abort the call without provider retries or compaction fallback.
+	BeforeRequest func(context.Context, string, provider.Request) (provider.Request, error)
 
 	// BeforeTurn, if set, is called before each turn's model call.
 	// Returning (allowed=false, reason) aborts the turn; reason is
 	// surfaced as an assistant-like status line. Used for rate-
 	// limiting, business-hour gates, and deny-by-default setups.
 	BeforeTurn func(step int) (allowed bool, reason string)
+
+	// BeforeTurnContext is the context-aware variant. When set it takes
+	// precedence over BeforeTurn and receives the current run's context.
+	BeforeTurnContext func(context.Context, int) (allowed bool, reason string)
 
 	// BeforeNextTurn runs synchronously before a continuation model call,
 	// after the previous response and all tool results have been appended.
@@ -122,9 +154,10 @@ type Agent struct {
 	startGeneration                                  uint64
 	startBase, startSystem, startModel, startSession string
 
-	mu        sync.Mutex
-	messages  []provider.Message
-	toolState map[string]json.RawMessage
+	streamReasoning bool // request readable summaries independently of effort
+	mu              sync.Mutex
+	messages        []provider.Message
+	toolState       map[string]json.RawMessage
 	// rev increments whenever the transcript slice is replaced or a
 	// message is appended. The TUI uses it as a cheap redraw cache key
 	// so editor-only typing doesn't copy/rebuild a long transcript on
@@ -276,6 +309,49 @@ func (a *Agent) SetTools(reg Registry) {
 	a.mu.Unlock()
 }
 
+// UpdateTools atomically transforms a snapshot of the current registry.
+// The callback must not call methods on this agent. Hosts use it when a
+// catalog refresh and runtime tool toggles can happen concurrently.
+func (a *Agent) UpdateTools(update func(Registry) Registry) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	current := maps.Clone(a.Tools)
+	if current == nil {
+		current = Registry{}
+	}
+	a.Tools = update(current)
+}
+
+// ToolRegistry returns a copy of the current registry. Hosts use it to
+// rebuild a registry without racing SetTools.
+func (a *Agent) ToolRegistry() Registry {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make(Registry, len(a.Tools))
+	for name, tool := range a.Tools {
+		out[name] = tool
+	}
+	return out
+}
+
+// hasTool reports whether name is registered. The registry can be
+// replaced by SetTools while a tool runs, so it is read under the lock.
+func (a *Agent) hasTool(name string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, err := a.Tools.Get(name)
+	return err == nil
+}
+
+// SetStreamReasoning requests readable reasoning for subsequent model calls.
+// It is safe to change while a call is streaming, but cannot change a request
+// that has already been sent.
+func (a *Agent) SetStreamReasoning(enabled bool) {
+	a.mu.Lock()
+	a.streamReasoning = enabled
+	a.mu.Unlock()
+}
+
 // SetMessages replaces the transcript (used when resuming a session).
 func (a *Agent) SetMessages(msgs []provider.Message) {
 	a.mu.Lock()
@@ -366,6 +442,19 @@ func (a *Agent) PromptWithTool(ctx context.Context, text string, call provider.T
 	return a.promptWithPrelude(ctx, text, nil, &call, origin, sink)
 }
 
+type pinnedInstructionsKey struct{}
+
+const pinnedInstructionsMeta = "pinned_instructions"
+
+// WithPinnedInstructions marks the instruction prefix of a submitted prompt
+// so compaction can carry it forward independently of the generated summary.
+func WithPinnedInstructions(ctx context.Context, instructions string) context.Context {
+	if instructions == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, pinnedInstructionsKey{}, instructions)
+}
+
 func (a *Agent) promptWithPrelude(ctx context.Context, text string, images []provider.ImageBlock, call *provider.ToolCallBlock, origin string, sink func(AgentEvent)) error {
 	if sink == nil {
 		sink = func(AgentEvent) {}
@@ -382,6 +471,9 @@ func (a *Agent) promptWithPrelude(ctx context.Context, text string, images []pro
 		content = append(content, img)
 	}
 	user := provider.Message{Role: provider.RoleUser, Content: content, Time: time.Now()}
+	if instructions, ok := ctx.Value(pinnedInstructionsKey{}).(string); ok && strings.HasPrefix(text, instructions) {
+		user.Meta = map[string]string{pinnedInstructionsMeta: instructions}
+	}
 
 	a.mu.Lock()
 	a.messages = append(a.messages, user)
@@ -399,7 +491,7 @@ func (a *Agent) promptWithPrelude(ctx context.Context, text string, images []pro
 		assistant := provider.Message{Role: provider.RoleAssistant, Content: []provider.Content{*call}, Time: time.Now(), Meta: map[string]string{"origin_extension": origin, "synthetic_tool_call": "true"}}
 		tool := provider.Message{Role: provider.RoleTool, Content: []provider.Content{provider.ToolResultBlock{CallID: call.ID, Content: result.Content, IsError: result.IsError}}, Time: time.Now(), Meta: toolResultMetadata(result.State, map[string][]provider.NestedToolCall{call.ID: result.NestedCalls})}
 		for _, name := range result.ActivateTools {
-			if _, err := a.Tools.Get(name); err == nil && !containsString(tool.AddedToolNames, name) {
+			if a.hasTool(name) && !containsString(tool.AddedToolNames, name) {
 				tool.AddedToolNames = append(tool.AddedToolNames, name)
 			}
 		}
@@ -479,8 +571,18 @@ func (a *Agent) runLoop(ctx context.Context, sink func(AgentEvent)) error {
 		}
 
 		sink(EvTurnStart{Step: step})
-		if a.BeforeTurn != nil {
-			if allowed, reason := a.BeforeTurn(step); !allowed {
+		beforeTurn := a.BeforeTurn
+		if a.BeforeTurnContext != nil {
+			beforeTurn = func(step int) (bool, string) { return a.BeforeTurnContext(ctx, step) }
+		}
+		if beforeTurn != nil {
+			allowed, reason := beforeTurn(step)
+			if err := ctx.Err(); err != nil {
+				sink(EvTurnEnd{Stop: provider.StopError, Err: err})
+				sink(EvDone{})
+				return err
+			}
+			if !allowed {
 				if reason == "" {
 					reason = "turn blocked by extension guard"
 				}
@@ -605,6 +707,10 @@ func RetryableProviderError(err error) bool {
 	if err == nil {
 		return false
 	}
+	var transformErr *RequestTransformError
+	if errors.As(err, &transformErr) {
+		return false
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
@@ -712,16 +818,21 @@ func (a *Agent) oneTurn(ctx context.Context, sink func(AgentEvent)) (provider.St
 			// next in-process request is rejected by providers like Anthropic
 			// with "tool_use ids were found without tool_result blocks". The
 			// repair is pure and a no-op on already-valid transcripts.
-			Messages:     repairToolUseResultPairs(withoutToolDisplay(a.messages)),
-			Tools:        a.Tools.Specs(),
-			Reasoning:    a.Reasoning,
-			MaxTokens:    a.MaxTokens,
-			Temperature:  a.Temperature,
-			SessionID:    a.SessionID,
-			MaxToolCalls: a.MaxToolCalls,
+			Messages:        repairToolUseResultPairs(withoutToolDisplay(a.messages)),
+			Tools:           a.Tools.Specs(),
+			Reasoning:       a.Reasoning,
+			StreamReasoning: a.streamReasoning,
+			MaxTokens:       a.MaxTokens,
+			Temperature:     a.Temperature,
+			SessionID:       a.SessionID,
+			MaxToolCalls:    a.MaxToolCalls,
 		}
 		a.mu.Unlock()
 		break
+	}
+	req, err := a.transformRequest(ctx, "chat", req)
+	if err != nil {
+		return provider.StopError, provider.Message{}, err
 	}
 	stream, err := a.Client.Stream(ctx, req)
 	if err != nil {
@@ -731,9 +842,10 @@ func (a *Agent) oneTurn(ctx context.Context, sink func(AgentEvent)) (provider.St
 	sink(EvAssistantStart{})
 
 	var (
-		stop     provider.StopReason
-		finalErr error
-		finalMsg provider.Message
+		stop          provider.StopReason
+		finalErr      error
+		finalMsg      provider.Message
+		reasoningTail []rune
 	)
 
 	for ev := range stream {
@@ -742,6 +854,24 @@ func (a *Agent) oneTurn(ctx context.Context, sink func(AgentEvent)) (provider.St
 			// nothing
 		case provider.EventTextDelta:
 			sink(EvTextDelta{Delta: e.Delta})
+		case provider.EventReasoningDelta:
+			if req.StreamReasoning {
+				// Keep only the compact display tail, independently of opaque
+				// replay blocks and without adding anything to model content.
+				const maxReasoningRunes = 8192
+				for _, r := range e.Delta {
+					reasoningTail = append(reasoningTail, r)
+					if len(reasoningTail) == 2*maxReasoningRunes {
+						copy(reasoningTail, reasoningTail[maxReasoningRunes:])
+						reasoningTail = reasoningTail[:maxReasoningRunes]
+					}
+				}
+				if len(reasoningTail) > maxReasoningRunes {
+					copy(reasoningTail, reasoningTail[len(reasoningTail)-maxReasoningRunes:])
+					reasoningTail = reasoningTail[:maxReasoningRunes]
+				}
+			}
+			sink(EvReasoningDelta{Delta: e.Delta})
 		case provider.EventToolStart:
 			sink(EvToolUseStart{ID: e.ID, Name: e.Name})
 		case provider.EventToolArgs:
@@ -782,6 +912,14 @@ func (a *Agent) oneTurn(ctx context.Context, sink func(AgentEvent)) (provider.St
 		}
 	}
 	if keep {
+		if len(reasoningTail) > 0 {
+			meta := make(map[string]string, len(finalMsg.Meta)+1)
+			for key, value := range finalMsg.Meta {
+				meta[key] = value
+			}
+			meta[provider.ReadableReasoningMetaKey] = string(reasoningTail)
+			finalMsg.Meta = meta
+		}
 		emit := finalMsg
 		suppress := false
 
@@ -862,7 +1000,7 @@ func (a *Agent) executeTools(ctx context.Context, msg provider.Message, sink fun
 			IsError: res.IsError,
 		})
 		for _, name := range res.ActivateTools {
-			if _, err := a.Tools.Get(name); err == nil && !containsString(addedTools, name) {
+			if a.hasTool(name) && !containsString(addedTools, name) {
 				addedTools = append(addedTools, name)
 			}
 		}
@@ -975,6 +1113,10 @@ func (a *Agent) runTool(ctx context.Context, tc provider.ToolCallBlock, sink fun
 		toolCtx := a.withToolRuntime(ctx, tc, sink)
 		runtime = ToolRuntimeFromContext(toolCtx)
 		out, err := tool.Execute(toolCtx, args, func(text string) {
+			if observer, ok := toolCtx.Value(toolProgressObserver{}).(func(AgentEvent)); ok && observer != nil {
+				observer(EvToolProgress{ID: tc.ID, Text: text})
+				return
+			}
 			if sink != nil {
 				sink(EvToolProgress{ID: tc.ID, Text: text})
 			}

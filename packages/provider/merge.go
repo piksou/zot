@@ -47,9 +47,9 @@ func MergeCatalog(live []Model) []Model {
 	for _, l := range live {
 		k := byKey(l.Provider, l.ID)
 		if s, ok := staticIndex[k]; ok {
-			// Yolo-Auto reports authoritative, account-specific limits and
-			// capabilities. Its seed entries are only offline fallbacks.
-			if l.Provider == "yolo-auto" {
+			// These providers report authoritative metadata. Their seed
+			// entries are only offline fallbacks.
+			if l.Provider == "xai" || l.Provider == "yolo-auto" || l.Provider == "cheaperinference" || l.Provider == "opper" || l.Provider == "runcrate" || l.Provider == "cloudgpu" || l.Provider == "uberllm" {
 				staticIndex[k] = l
 				continue
 			}
@@ -59,6 +59,9 @@ func MergeCatalog(live []Model) []Model {
 			s.Speculative = false
 			if l.DisplayName != "" {
 				s.DisplayName = l.DisplayName
+			}
+			if len(l.Input) > 0 {
+				s.Input = append([]string(nil), l.Input...)
 			}
 			staticIndex[k] = s
 		} else {

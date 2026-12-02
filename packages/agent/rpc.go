@@ -64,18 +64,23 @@ func runRPCMode(ctx context.Context, args Args, version string) error {
 		}
 	}
 	extMgr.WaitForReady(3 * time.Second)
+	for _, err := range loadBuiltinMCP(ctx, extMgr, args, r.CWD) {
+		fmt.Fprintln(os.Stderr, "MCP load:", err)
+	}
 	defer extMgr.Stop(2 * time.Second)
 	r.MergeExtensionTools(&extToolAdapter{mgr: extMgr})
 
 	ag := r.NewAgent()
 	wireNonInteractiveAgentExtHooks(ctx, ag, extMgr)
 
-	// /reload-ext hot-reload callback (also triggered via rpc
-	// `reload_ext` if/when added). Rebuilds the tool registry on the
-	// current agent so freshly-registered extension tools become
-	// callable without restarting the rpc process.
+	// Rebuild the live tool registry after extension or built-in reloads
+	// so updated tools become callable without restarting the RPC process.
 	adapter := &extToolAdapter{mgr: extMgr}
+	// Serialized: built-in MCP may refresh from a background goroutine.
+	var refreshMu sync.Mutex
 	extMgr.SetOnReload(func() {
+		refreshMu.Lock()
+		defer refreshMu.Unlock()
 		resolved, err := Resolve(args, true)
 		if err != nil {
 			return
@@ -289,6 +294,10 @@ func (s *rpcServer) dispatch(cmd, id string, raw []byte) {
 			s.writeError(id, cmd, err.Error())
 			return
 		}
+		if err := CheckProviderEnabled(s.provider); err != nil {
+			s.writeError(id, cmd, err.Error())
+			return
+		}
 		m, err := provider.FindModel(s.provider, req.Model)
 		if err != nil {
 			s.writeError(id, cmd, err.Error())
@@ -359,10 +368,14 @@ func (s *rpcServer) runPrompt(id, message string, images []struct {
 		imgs = append(imgs, provider.ImageBlock{MimeType: im.MimeType, Data: im.Data})
 	}
 
+	s.agent.SetStreamReasoning(s.args.ShowReasoning)
 	err := s.agent.Prompt(subCtx, message, imgs, func(ev core.AgentEvent) {
 		// EvDone is emitted by the agent loop and we re-emit our own
 		// 'done' below; suppressing it here avoids duplicate frames.
 		if _, ok := ev.(core.EvDone); ok {
+			return
+		}
+		if _, ok := ev.(core.EvReasoningDelta); ok && !s.args.ShowReasoning {
 			return
 		}
 		s.writeEvent(modes.EventToJSON(ev))

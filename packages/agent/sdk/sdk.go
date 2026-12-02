@@ -63,9 +63,17 @@ type Config struct {
 	// system prompt. Useful for project-specific instructions.
 	AppendSystemPrompt []string
 
+	// AppendCompactionPrompt adds instructions after the summary template.
+	// A nonblank $ZOT_HOME/COMPACT.md replaces the built-in template.
+	// Applies to manual and automatic summaries.
+	AppendCompactionPrompt []string
+
 	// Reasoning sets the reasoning effort for models that support it
 	// ("minimum", "low", "medium", "high", "xhigh", "max"). Empty disables it.
 	Reasoning string
+
+	// ShowReasoning opts in to reasoning_delta events. Off by default.
+	ShowReasoning bool
 
 	// Temperature sets the sampling temperature. Nil = provider default.
 	Temperature *float32
@@ -98,11 +106,12 @@ type Config struct {
 // Runtime is one zot agent session. Safe for use from one goroutine
 // at a time per Runtime; create separate Runtimes for parallel work.
 type Runtime struct {
-	mu       sync.Mutex
-	agent    *core.Agent
-	provider string
-	model    string
-	cwd      string
+	mu            sync.Mutex
+	agent         *core.Agent
+	provider      string
+	model         string
+	cwd           string
+	showReasoning bool
 
 	// activeCancel is set while a Prompt is streaming.
 	activeCancel context.CancelFunc
@@ -127,31 +136,33 @@ func New(cfg Config) (*Runtime, error) {
 	}
 	ag := r.NewAgent()
 	return &Runtime{
-		agent:    ag,
-		provider: r.Provider,
-		model:    r.Model,
-		cwd:      r.CWD,
+		agent:         ag,
+		provider:      r.Provider,
+		model:         r.Model,
+		cwd:           r.CWD,
+		showReasoning: cfg.ShowReasoning,
 	}, nil
 }
 
 func argsFromConfig(cfg Config) agent.Args {
 	return agent.Args{
-		Mode:               agent.ModeJSON, // headless
-		Provider:           cfg.Provider,
-		Model:              cfg.Model,
-		CWD:                cfg.CWD,
-		APIKey:             cfg.APIKey,
-		BaseURL:            cfg.BaseURL,
-		SystemPrompt:       cfg.SystemPrompt,
-		SystemPromptSet:    cfg.SystemPromptSet || cfg.SystemPrompt != "",
-		AppendSystemPrompt: cfg.AppendSystemPrompt,
-		Reasoning:          cfg.Reasoning,
-		Temperature:        cfg.Temperature,
-		MaxSteps:           cfg.MaxSteps,
-		Tools:              cfg.Tools,
-		CodemodeSettings:   cfg.Codemode,
-		NoTools:            cfg.NoTools,
-		NoSess:             true, // SDK callers manage persistence themselves
+		Mode:                   agent.ModeJSON, // headless
+		Provider:               cfg.Provider,
+		Model:                  cfg.Model,
+		CWD:                    cfg.CWD,
+		APIKey:                 cfg.APIKey,
+		BaseURL:                cfg.BaseURL,
+		SystemPrompt:           cfg.SystemPrompt,
+		SystemPromptSet:        cfg.SystemPromptSet || cfg.SystemPrompt != "",
+		AppendSystemPrompt:     cfg.AppendSystemPrompt,
+		AppendCompactionPrompt: cfg.AppendCompactionPrompt,
+		Reasoning:              cfg.Reasoning,
+		Temperature:            cfg.Temperature,
+		MaxSteps:               cfg.MaxSteps,
+		Tools:                  cfg.Tools,
+		CodemodeSettings:       cfg.Codemode,
+		NoTools:                cfg.NoTools,
+		NoSess:                 true, // SDK callers manage persistence themselves
 	}
 }
 
@@ -248,7 +259,11 @@ func (r *Runtime) Prompt(ctx context.Context, text string, images []Image) (<-ch
 			r.activeCancel = nil
 			r.mu.Unlock()
 		}()
+		r.agent.SetStreamReasoning(r.showReasoning)
 		err := r.agent.Prompt(subCtx, text, imgBlocks, func(ev core.AgentEvent) {
+			if _, ok := ev.(core.EvReasoningDelta); ok && !r.showReasoning {
+				return
+			}
 			out <- toEvent(ev)
 		})
 		if err != nil && !errors.Is(err, context.Canceled) {
@@ -307,6 +322,9 @@ func (r *Runtime) SetModel(model string) error {
 	}
 	if r.activeCancel != nil {
 		return ErrBusy
+	}
+	if err := agent.CheckProviderEnabled(r.provider); err != nil {
+		return err
 	}
 	m, err := provider.FindModel(r.provider, model)
 	if err != nil {

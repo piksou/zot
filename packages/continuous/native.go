@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/patriceckhart/zot/packages/continuous/storage"
@@ -45,7 +46,7 @@ const (
 	TaskKindCompaction = "zot.compaction"
 
 	generationVersion = 1
-	toolVersion       = 1
+	toolVersion       = 2
 	compactionVersion = 1
 
 	// executorTasks marks recovery actions of generation chains.
@@ -102,10 +103,14 @@ type toolRef struct {
 }
 
 type toolInput struct {
-	RunID  string          `json:"run_id"`
-	CallID string          `json:"call_id"`
-	Name   string          `json:"name"`
-	Args   json.RawMessage `json:"args,omitempty"`
+	ParentTask string          `json:"parent_task,omitempty"`
+	NestedKey  string          `json:"nested_key,omitempty"`
+	Depth      int             `json:"depth,omitempty"`
+	Origin     string          `json:"origin,omitempty"`
+	RunID      string          `json:"run_id"`
+	CallID     string          `json:"call_id"`
+	Name       string          `json:"name"`
+	Args       json.RawMessage `json:"args,omitempty"`
 	// After is the previous sibling. Tools of a round run sequentially.
 	After string `json:"after,omitempty"`
 	// Turn is the generation turn that requested the call.
@@ -134,8 +139,10 @@ type toolCheckpoint struct {
 const maxUnresolved = 5
 
 type toolOutcome struct {
-	Entry  uint64 `json:"entry"`
-	Status string `json:"status"`
+	Nested   *storedNestedResult `json:"nested,omitempty"`
+	Executed bool                `json:"executed,omitempty"`
+	Entry    uint64              `json:"entry"`
+	Status   string              `json:"status"`
 	// Handoff is set when the result ended the chain with a handoff.
 	Handoff bool `json:"handoff,omitempty"`
 	// Terminate is set when the result asked to end the run without
@@ -205,7 +212,9 @@ func (r *Runtime) MigrateLegacy(ctx context.Context) (migrated int, blocked map[
 				}
 				blocked[id] = cause
 				notice := outboxOp("migration-blocked-"+run.ID, "migration.blocked", id, "interrupted run cannot continue without a decision: "+cause.Error(), map[string]string{"run_id": run.ID, "error": cause.Error()})
-				if _, seen := snap.Get(outboxKey("migration-blocked-" + run.ID)); seen {
+				if seen, err := exists(snap, outboxKey("migration-blocked-"+run.ID)); err != nil {
+					return migrated, blocked, err
+				} else if seen {
 					break
 				}
 				ops = []storage.Operation{notice}
@@ -354,7 +363,7 @@ func startChainOps(snap storage.Snapshot, c *Conversation) ([]storage.Operation,
 	if c.QueueHeld {
 		return nil, nil
 	}
-	queue, err := snap.Page("queue/"+c.ID+"/", "", 100)
+	queue, err := storage.Page(context.Background(), snap, "queue/"+c.ID+"/", "", 100)
 	if err != nil {
 		return nil, err
 	}
@@ -464,7 +473,7 @@ func (r *Runtime) AdmitQueued(ctx context.Context) (int, error) {
 	want := map[string]bool{}
 	after := ""
 	for {
-		page, err := snap.Page("queue/", after, 500)
+		page, err := storage.Page(context.Background(), snap, "queue/", after, 500)
 		if err != nil {
 			return 0, err
 		}
@@ -489,7 +498,11 @@ func (r *Runtime) AdmitQueued(ctx context.Context) (int, error) {
 			if err != nil {
 				return started, err
 			}
-			if _, active := snap.Get(chainKey(id)); held || active {
+			active, err := exists(snap, chainKey(id))
+			if err != nil {
+				return started, err
+			}
+			if held || active {
 				break
 			}
 			c, err := conversation(snap, id)
@@ -545,6 +558,15 @@ func NewNativeExecutor(r *Runtime, engine func() Engine, opts ExecutionOptions) 
 // inputs at every tick.
 func (x *NativeExecutor) Scheduler(reg TaskRegistry) *TaskScheduler {
 	s := NewTaskScheduler(x.r, reg)
+	// Nested work executes only after a live parent supplies its operation.
+	// Recovery of a non-replayed parent aborts descendants instead.
+	s.Ready = func(t Task) bool {
+		if t.Kind != TaskKindTool {
+			return true
+		}
+		var in toolInput
+		return json.Unmarshal(t.Input, &in) == nil && in.ParentTask == ""
+	}
 	if x.opts.Extensions != nil {
 		s.Resolve = x.opts.Extensions.task
 	}
@@ -587,6 +609,12 @@ func (x *NativeExecutor) Register(reg TaskRegistry) error {
 	}
 	if err := reg.Register(TaskDefinition{
 		Kind: TaskKindTool, Version: toolVersion, JoinOnAbort: true,
+		Migrate: func(from int, phase string, checkpoint json.RawMessage) (string, json.RawMessage, error) {
+			if from != 1 {
+				return "", nil, fmt.Errorf("unsupported tool task version %d", from)
+			}
+			return phase, checkpoint, nil
+		},
 		Initial: func(raw json.RawMessage) (Next, error) {
 			var in toolInput
 			if err := json.Unmarshal(raw, &in); err != nil || in.CallID == "" || in.Name == "" {
@@ -704,7 +732,10 @@ func (x *NativeExecutor) request(ctx context.Context, tc TaskContext) (Next, err
 					switch published, err := publishSummaryOps(ctx, tx, &fresh, bg); {
 					case errors.Is(err, ErrCompactionStale):
 						notice = "background compaction discarded as stale"
-						stats, _, _ := read[CompactionMetrics](tx.View(), compactionStatsKey)
+						stats, _, err := read[CompactionMetrics](tx.View(), compactionStatsKey)
+						if isReadFailure(err) {
+							return Next{}, err
+						}
 						stats.Stale++
 						tx.Put(compactionStatsKey, stats)
 					case err != nil:
@@ -750,10 +781,15 @@ func (x *NativeExecutor) request(ctx context.Context, tc TaskContext) (Next, err
 		agent.System = req.System
 		agent.SetMessages(req.Messages)
 	}
-	_, backgroundRunning := tc.Snapshot.Get(backgroundKey(c.ID))
+	backgroundRunning, err := exists(tc.Snapshot, backgroundKey(c.ID))
+	if err != nil {
+		return Next{}, err
+	}
 	startBackground := !tc.Interrupted && !backgroundRunning && policy.BackgroundTokens > 0 && estimateTokens(agent.Messages())+len(agent.System)/4 > policy.BackgroundTokens
 	// Durable retries replace the agent's in-memory ones.
 	agent.MaxRetries = 0
+	// Partial records serve attached views, including views joining mid-call.
+	agent.SetStreamReasoning(x.opts.PartialFlushInterval >= 0)
 	interrupted := tc.Interrupted
 	err = tc.StartEffect(ctx, nil, func(tx *TaskTx) error {
 		if !interrupted {
@@ -789,6 +825,11 @@ func (x *NativeExecutor) request(ctx context.Context, tc TaskContext) (Next, err
 		case core.EvUsage:
 			if !e.Auxiliary {
 				usage, usageKnown = usage.Add(e.Usage), true
+			}
+		case core.EvReasoningDelta:
+			if partial != nil {
+				partial.addReasoning(e.Delta, ev)
+				return
 			}
 		case core.EvTextDelta:
 			if partial != nil {
@@ -901,7 +942,9 @@ func (x *NativeExecutor) request(ctx context.Context, tc TaskContext) (Next, err
 			return x.finish(tx, &fresh, "failed", reason, "")
 		}
 		// The response replaces the live partial atomically.
-		if _, ok := tx.Snapshot.Get(partialKey(c.ID)); ok {
+		if ok, err := exists(tx.Snapshot, partialKey(c.ID)); err != nil {
+			return Next{}, err
+		} else if ok {
 			tx.Delete(partialKey(c.ID))
 		}
 		fresh.EntrySequence++
@@ -1074,6 +1117,9 @@ func (x *NativeExecutor) summarize(ctx context.Context, tc TaskContext) (Next, e
 }
 
 // noticeOps appends a recovery notice to the chain in tx.
+//
+// A failed remote read only drops the human-facing notice: the failure has
+// already terminated the store, so the commit carrying it cannot succeed.
 func (x *NativeExecutor) noticeOps(tx *TaskTx, notice string) {
 	chain, ok, _ := read[Chain](tx.View(), chainKey(tx.Task().ConversationID))
 	if !ok {
@@ -1093,6 +1139,18 @@ func (x *NativeExecutor) collect(ctx context.Context, tc TaskContext) (Next, err
 		return Next{}, err
 	}
 	waited := tc.Waited
+	if len(waited) == 0 && len(cp.Calls) != 0 {
+		// A reservation clears WaitOn before collect runs. If interrupted,
+		// recover the tool outcomes from the generation checkpoint on replay.
+		waited = make([]Task, 0, len(cp.Calls))
+		for _, ref := range cp.Calls {
+			task, _, err := read[Task](tc.Snapshot, taskKey(ref.Task))
+			if err != nil {
+				return Next{}, err
+			}
+			waited = append(waited, task)
+		}
+	}
 	c, err := conversation(tc.Snapshot, tc.Task.ConversationID)
 	if err != nil {
 		return Next{}, err
@@ -1215,6 +1273,8 @@ func repairToolResults(tx *TaskTx, c *Conversation, calls []toolRef, waited []Ta
 	for _, ref := range calls {
 		t, ok := byID[ref.Task]
 		if !ok {
+			// A failed remote read terminates the store, so the repair
+			// commit fails instead of writing a wrong result.
 			t, _, _ = read[Task](tx.Snapshot, taskKey(ref.Task))
 		}
 		var out toolOutcome
@@ -1254,7 +1314,11 @@ func (x *NativeExecutor) finish(tx *TaskTx, c *Conversation, state, reason, noti
 	if err != nil || !ok || chain.Task != tx.Task().ID {
 		return Next{}, fmt.Errorf("%w: generation without chain", storage.ErrCorrupt)
 	}
-	tx.Ops(settleOps(view, chain.Submissions, state)...)
+	settled, err := settleOps(view, chain.Submissions, state)
+	if err != nil {
+		return Next{}, err
+	}
+	tx.Ops(settled...)
 	pending, err := pendingApprovals(view, c.ID)
 	if err != nil {
 		return Next{}, err
@@ -1267,7 +1331,11 @@ func (x *NativeExecutor) finish(tx *TaskTx, c *Conversation, state, reason, noti
 	}
 	// A live partial of this chain is retained as final output, so no live
 	// record outlives its chain.
-	if p, ok, _ := read[Partial](view, partialKey(c.ID)); ok && !p.Final {
+	p, ok, err := read[Partial](view, partialKey(c.ID))
+	if isReadFailure(err) {
+		return Next{}, err
+	}
+	if ok && !p.Final {
 		p.Final, p.Updated = true, time.Now().UTC()
 		tx.Put(partialKey(c.ID), p)
 	}
@@ -1282,7 +1350,7 @@ func (x *NativeExecutor) finish(tx *TaskTx, c *Conversation, state, reason, noti
 			chain.Notices = append(chain.Notices, fmt.Sprintf("%d queued input(s) withdrawn by the abort", n))
 		}
 	case "failed":
-		if queued, err := view.Page("queue/"+c.ID+"/", "", 1); err != nil {
+		if queued, err := storage.Page(context.Background(), view, "queue/"+c.ID+"/", "", 1); err != nil {
 			return Next{}, err
 		} else if len(queued) > 0 {
 			c.QueueHeld = true
@@ -1358,11 +1426,20 @@ func (x *NativeExecutor) runTool(ctx context.Context, tc TaskContext) (Next, err
 	if err != nil {
 		return Next{}, err
 	}
-	agent, err := prepareAgent(ctx, x.engine(), tc.Snapshot, c, 0, exts)
-	if err != nil {
-		return Next{}, err
+	var agent *core.Agent
+	if binding, ok := ctx.Value(nestedBindingKey{}).(*nestedBinding); ok && in.ParentTask != "" {
+		agent = binding.guard
+	} else {
+		agent, err = prepareAgent(ctx, x.engine(), tc.Snapshot, c, 0, exts)
+		if err != nil {
+			return Next{}, err
+		}
+		x.wireNestedExecution(agent, c.ID)
 	}
+	ctx = context.WithValue(ctx, toolTaskContextKey{}, tc)
 	identity := ToolCallIdentity{RunID: in.RunID, ConversationID: c.ID, CallID: in.CallID}
+	ctx = context.WithValue(ctx, toolCallKey{}, identity)
+	ctx = core.WithToolOperationKey(ctx, identity.OperationKey())
 	call := provider.ToolCallBlock{ID: in.CallID, Name: in.Name, Arguments: in.Args}
 	// Events of the call are held until the commit that records them.
 	gate := newEventGate(x.opts.Sink)
@@ -1396,8 +1473,16 @@ func (x *NativeExecutor) runTool(ctx context.Context, tc TaskContext) (Next, err
 			status = "interrupted"
 		}
 		call.Arguments = cp.Args
+		if !replayed {
+			if err := tc.Commit(ctx, func(tx *TaskTx) error { return abortNestedChildren(tx) }); err != nil {
+				return Next{}, err
+			}
+			if err := x.awaitNestedSettlement(ctx, tc); err != nil {
+				return Next{}, err
+			}
+		}
 	default:
-		args, allowed, reason, policy := authorizeCall(ctx, x.r, agent, c.ID, call, exts)
+		args, allowed, reason, policy := authorizeCall(ctx, x.r, agent, c.ID, call, exts, nil)
 		if !allowed {
 			result = core.ToolResult{IsError: true, Content: []provider.Content{provider.TextBlock{Text: reason}}}
 			status = "blocked"
@@ -1474,15 +1559,28 @@ func (x *NativeExecutor) runTool(ctx context.Context, tc TaskContext) (Next, err
 			status = "failed"
 		}
 	}
+	// A replay may omit calls issued by an earlier invocation. Settle those
+	// owned children before publishing the parent's result.
+	if err := tc.Commit(ctx, abortNestedChildren); err != nil {
+		return Next{}, err
+	}
+	if err := x.awaitNestedSettlement(ctx, tc); err != nil {
+		return Next{}, err
+	}
 	ev := core.EvToolResult{ID: call.ID, Name: call.Name, Args: call.Arguments, Status: status, Executed: executed, Result: result}
 	req, handoff := handoffFromResult(call.Name, result)
 	return Next{
 		Commit: func(tx *TaskTx) (Next, error) {
-			if handoff && !tx.Task().AbortRequested {
+			if handoff && in.ParentTask == "" && !tx.Task().AbortRequested {
 				return commitHandoff(tx, in, call.ID, result, req)
 			}
 			next, err := commitToolResult(tx, call.ID, result, status, notice, "completed")
-			if err == nil && result.Terminate && executed {
+			if err == nil && in.ParentTask != "" {
+				out := next.Result.(toolOutcome)
+				out.Executed = executed
+				next.Result = out
+			}
+			if err == nil && in.ParentTask == "" && result.Terminate && executed {
 				next.Result = toolOutcome{Entry: next.Result.(toolOutcome).Entry, Status: status, Terminate: true}
 			}
 			return next, err
@@ -1512,6 +1610,18 @@ func (x *NativeExecutor) requestApproval(c Conversation, in toolInput, cp toolCh
 			return Next{}, err
 		}
 		a = Approval{ID: uuid.NewString(), ConversationID: c.ID, RunID: in.RunID, CallID: call.ID, Tool: call.Name, Args: args, ArgsHash: argsHash(args), Summary: req.Summary, State: approvalPending, PolicyRevision: fresh.ConfigRevision, Created: time.Now().UTC(), Revision: tx.Snapshot.Revision() + 1}
+		if in.ParentTask != "" {
+			var parent toolInput
+			t, ok, err := read[Task](tx.Snapshot, taskKey(in.ParentTask))
+			if isReadFailure(err) {
+				return Next{}, err
+			}
+			if ok {
+				_ = json.Unmarshal(t.Input, &parent)
+			}
+			a.ParentTool = parent.Name
+			a.Summary = fmt.Sprintf("%s (nested in %s)", firstNonEmpty(req.Summary, call.Name), parent.Name)
+		}
 		if req.TTL > 0 {
 			exp := a.Created.Add(req.TTL)
 			a.ExpiresAt = &exp
@@ -1556,6 +1666,9 @@ func commitHandoff(tx *TaskTx, in toolInput, callID string, result core.ToolResu
 			continue
 		}
 		sibling, ok, err := read[Task](view, taskKey(ref.Task))
+		if isReadFailure(err) {
+			return Next{}, err
+		}
 		if err != nil || !ok || sibling.State == "terminal" {
 			continue
 		}
@@ -1606,6 +1719,18 @@ func (x *NativeExecutor) abortTool(ctx context.Context, tc TaskContext) (Next, e
 }
 
 func commitToolResult(tx *TaskTx, callID string, result core.ToolResult, status, notice, outcome string) (Next, error) {
+	var in toolInput
+	if err := json.Unmarshal(tx.Task().Input, &in); err != nil {
+		return Next{}, err
+	}
+	if in.ParentTask != "" {
+		return commitNestedResult(tx, in, result, status, notice, outcome)
+	}
+	nested, err := committedNestedCalls(tx.View(), tx.Task().ID)
+	if err != nil {
+		return Next{}, err
+	}
+	result.NestedCalls = nested
 	c, err := conversation(tx.View(), tx.Task().ConversationID)
 	if err != nil {
 		return Next{}, err
@@ -1613,12 +1738,14 @@ func commitToolResult(tx *TaskTx, callID string, result core.ToolResult, status,
 	c.EntrySequence++
 	block := provider.ToolResultBlock{CallID: callID, Content: result.Content, IsError: result.IsError}
 	entry := Entry{ID: uuid.NewString(), ConversationID: c.ID, Revision: tx.Snapshot.Revision() + 1, Type: entryToolResult, Content: core.ToolResultText(result), Time: time.Now().UTC()}
-	entry.Message = marshalMessage(provider.Message{Role: provider.RoleTool, Content: []provider.Content{block}, Time: time.Now().UTC()})
+	entry.Message = marshalMessage(provider.Message{Role: provider.RoleTool, Content: []provider.Content{block}, Time: time.Now().UTC(), Meta: nestedMetadata(callID, result.NestedCalls)})
 	tx.Put(entryKey(c.ID, c.EntrySequence), entry)
 	c.Revision = tx.Snapshot.Revision() + 1
 	tx.Put("conversation/"+c.ID, c)
 	// The progress record of this call is replaced by its result.
-	if _, ok := tx.Snapshot.Get(progressKey(tx.Task().ID)); ok {
+	if ok, err := exists(tx.Snapshot, progressKey(tx.Task().ID)); err != nil {
+		return Next{}, err
+	} else if ok {
 		tx.Delete(progressKey(tx.Task().ID))
 	}
 	next := Next{Outcome: outcome, Result: toolOutcome{Entry: c.EntrySequence, Status: status}}
@@ -1629,7 +1756,11 @@ func commitToolResult(tx *TaskTx, callID string, result core.ToolResult, status,
 		// Recovery decisions are for humans: recorded on the chain, never
 		// model-visible.
 		next.Error = notice
-		if chain, ok, _ := read[Chain](tx.View(), chainKey(c.ID)); ok {
+		chain, ok, err := read[Chain](tx.View(), chainKey(c.ID))
+		if isReadFailure(err) {
+			return Next{}, err
+		}
+		if ok {
 			chain.Notices = append(chain.Notices, notice)
 			chain.Revision = tx.Snapshot.Revision() + 1
 			tx.Put(chainKey(c.ID), chain)
@@ -1715,7 +1846,9 @@ func (x *NativeExecutor) startSubagent(ctx context.Context, tc TaskContext, in t
 			}
 			tx.Ops(ops...)
 			tx.Put("conversation/"+child.ID, child)
-			if _, active := view.Get(chainKey(child.ID)); !active {
+			if active, err := exists(view, chainKey(child.ID)); err != nil {
+				return Next{}, err
+			} else if !active {
 				start, err := startChainOps(tx.View(), &child)
 				if err != nil {
 					return Next{}, err
@@ -1793,14 +1926,20 @@ func (x *NativeExecutor) subagentResult(ctx context.Context, tc TaskContext) (Ne
 // is refused by the fence, so it cannot overwrite a newer attempt or a
 // terminal result.
 type taskPartial struct {
-	tc       TaskContext
-	base     Partial
-	gate     *eventGate
-	interval time.Duration
-	mu       sync.Mutex
-	buf      strings.Builder
-	dirty    bool
-	trunc    bool
+	tc TaskContext
+	// Immutable identity lets previews validate the fence without taking
+	// the invocation mutex, which checkpoint writes hold during storage I/O.
+	taskID         string
+	invocation     string
+	base           Partial
+	gate           *eventGate
+	interval       time.Duration
+	mu             sync.Mutex
+	buf            strings.Builder
+	reasoning      string
+	reasoningBytes int64
+	dirty          bool
+	trunc          bool
 	// wake signals the loop that new text arrived; it holds at most one
 	// pending signal.
 	wake chan struct{}
@@ -1825,9 +1964,13 @@ func partialDelay(interval time.Duration, n int) time.Duration {
 
 func newTaskPartial(tc TaskContext, interval time.Duration, base Partial, gate *eventGate) *taskPartial {
 	if interval <= 0 {
-		interval = PartialFlushInterval
+		interval = PartialPersistInterval
 	}
 	p := &taskPartial{tc: tc, base: base, gate: gate, interval: interval, wake: make(chan struct{}, 1), quit: make(chan struct{}), done: make(chan struct{})}
+	tc.inv.mu.Lock()
+	p.taskID, p.invocation = tc.inv.task.ID, tc.inv.task.Invocation
+	tc.inv.mu.Unlock()
+	tc.inv.s.r.livePartials.Store(base.ConversationID, p)
 	go p.loop()
 	return p
 }
@@ -1845,6 +1988,32 @@ func (p *taskPartial) add(delta string, ev core.AgentEvent) {
 		delta, p.trunc = delta[:room], true
 	}
 	p.buf.WriteString(delta)
+	p.dirty = true
+	if p.wake != nil {
+		select {
+		case p.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// addReasoning retains a rolling suffix so long thinking runs remain live.
+func (p *taskPartial) addReasoning(delta string, ev core.AgentEvent) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.gate.hold(ev)
+	p.reasoningBytes += int64(len(delta))
+	if len(delta) > MaxPartialReasoningBytes {
+		delta = delta[len(delta)-MaxPartialReasoningBytes:]
+		p.reasoning = ""
+	}
+	p.reasoning += delta
+	if len(p.reasoning) > MaxPartialReasoningBytes {
+		p.reasoning = p.reasoning[len(p.reasoning)-MaxPartialReasoningBytes:]
+	}
+	for len(p.reasoning) > 0 && !utf8.RuneStart(p.reasoning[0]) {
+		p.reasoning = p.reasoning[1:]
+	}
 	p.dirty = true
 	if p.wake != nil {
 		select {
@@ -1907,6 +2076,7 @@ func (p *taskPartial) flush() int {
 	}
 	rec := p.base
 	rec.Text, rec.Truncated, rec.Updated = p.buf.String(), p.trunc, time.Now().UTC()
+	rec.Reasoning, rec.ReasoningBytes = p.reasoning, p.reasoningBytes
 	p.dirty = false
 	// Text and held events are captured under one lock, so the events
 	// released below are exactly those whose text this commit records.
@@ -1918,21 +2088,25 @@ func (p *taskPartial) flush() int {
 	}) == nil {
 		p.gate.release(upto)
 	}
-	return len(rec.Text)
+	return len(rec.Text) + len(rec.Reasoning)
 }
 
 func (p *taskPartial) stop() {
+	if p.tc.inv != nil {
+		p.tc.inv.s.r.livePartials.CompareAndDelete(p.base.ConversationID, p)
+	}
 	close(p.quit)
 	<-p.done
 }
 
 // ToolProgress is the bounded, committed progress of a running tool task.
 type ToolProgress struct {
-	TaskID    string    `json:"task_id"`
-	CallID    string    `json:"call_id"`
-	Text      string    `json:"text"`
-	Truncated bool      `json:"truncated,omitempty"`
-	Updated   time.Time `json:"updated"`
+	TaskID       string    `json:"task_id"`
+	CallID       string    `json:"call_id"`
+	ParentCallID string    `json:"parent_call_id,omitempty"`
+	Text         string    `json:"text"`
+	Truncated    bool      `json:"truncated,omitempty"`
+	Updated      time.Time `json:"updated"`
 }
 
 func progressKey(taskID string) string { return "progress/" + taskID }
@@ -1974,6 +2148,9 @@ func (p *toolProgress) add(text string, ev core.AgentEvent) {
 func (p *toolProgress) flush() {
 	p.mu.Lock()
 	rec := ToolProgress{TaskID: p.tc.Task.ID, CallID: p.call, Text: p.text, Truncated: p.trunc, Updated: time.Now().UTC()}
+	if in, _, err := decodeTool(p.tc.Task); err == nil && in.ParentTask != "" {
+		rec.ParentCallID = strings.SplitN(in.CallID, "/n/", 2)[0]
+	}
 	p.last = rec.Updated
 	upto := p.gate.cover()
 	p.mu.Unlock()
@@ -2019,10 +2196,13 @@ func (r *Runtime) TaskView(ctx context.Context, conversationID string) (TaskView
 		return TaskView{}, err
 	} else if ok {
 		view.Chain = &chain
-		run := chainRun(snap, chain)
+		run, err := chainRun(snap, chain)
+		if err != nil {
+			return TaskView{}, err
+		}
 		view.Run = &run
 	}
-	rows, err := snap.Page("task-conversation/"+conversationID+"/", "", 1000)
+	rows, err := storage.Page(context.Background(), snap, "task-conversation/"+conversationID+"/", "", 1000)
 	if err != nil {
 		return TaskView{}, err
 	}
@@ -2069,20 +2249,31 @@ func pendingSnapshot(snap storage.Snapshot, ops []storage.Operation) storage.Sna
 }
 
 func (o *overlaySnapshot) Get(key string) (json.RawMessage, bool) {
+	b, ok, _ := o.GetContext(context.Background(), key)
+	return b, ok
+}
+
+// GetContext applies pending operations over a checked base read.
+func (o *overlaySnapshot) GetContext(ctx context.Context, key string) (json.RawMessage, bool, error) {
 	if op, ok := o.ops[key]; ok {
 		if op.Delete {
-			return nil, false
+			return nil, false, nil
 		}
-		return op.Value, true
+		return op.Value, true, nil
 	}
-	return o.Snapshot.Get(key)
+	return storage.Get(ctx, o.Snapshot, key)
 }
 
 func (o *overlaySnapshot) Page(prefix, after string, limit int) ([]storage.Record, error) {
+	return o.PageContext(context.Background(), prefix, after, limit)
+}
+
+// PageContext merges pending operations with a checked base page.
+func (o *overlaySnapshot) PageContext(ctx context.Context, prefix, after string, limit int) ([]storage.Record, error) {
 	// Overlaid deletes can hide base rows, so fetch extra, within the
 	// store's page bound. Callers page on, so a short page is only slower.
 	fetch := min(limit+len(o.ops), 1000)
-	base, err := o.Snapshot.Page(prefix, after, fetch)
+	base, err := storage.Page(ctx, o.Snapshot, prefix, after, fetch)
 	if err != nil {
 		return nil, err
 	}
@@ -2139,11 +2330,16 @@ func mergeOps(ops []storage.Operation) []storage.Operation {
 
 // chainRun projects the active chain onto the run shape for run-oriented
 // clients. The projection is read-only; nothing drives it.
-func chainRun(snap storage.Snapshot, chain Chain) Run {
+// A read failure is returned. A corrupt task record keeps the partial
+// projection, as before, so a damaged record stays visible to inspection.
+func chainRun(snap storage.Snapshot, chain Chain) (Run, error) {
 	run := Run{ID: chain.RunID, ConversationID: chain.ConversationID, Submissions: chain.Submissions, Phase: "request", Turn: 1, Attempt: 1, Notices: chain.Notices, Revision: chain.Revision}
-	t, ok, _ := read[Task](snap, taskKey(chain.Task))
+	t, ok, err := read[Task](snap, taskKey(chain.Task))
+	if err != nil && !errors.Is(err, storage.ErrCorrupt) {
+		return run, err
+	}
 	if !ok {
-		return run
+		return run, nil
 	}
 	run.AbortRequested = t.AbortRequested
 	if _, cp, err := decodeGeneration(t); err == nil {
@@ -2152,7 +2348,11 @@ func chainRun(snap storage.Snapshot, chain Chain) Run {
 			run.Phase = "tools"
 			for _, ref := range cp.Calls {
 				intent := ToolIntent{CallID: ref.CallID, State: "pending"}
-				if tool, ok, _ := read[Task](snap, taskKey(ref.Task)); ok {
+				tool, ok, err := read[Task](snap, taskKey(ref.Task))
+				if err != nil && !errors.Is(err, storage.ErrCorrupt) {
+					return run, err
+				}
+				if ok {
 					in, tcp, _ := decodeTool(tool)
 					intent.Name, intent.Args, intent.Replay, intent.Approval = in.Name, tcp.Args, tcp.Replay, tcp.Approval
 					switch {
@@ -2170,14 +2370,20 @@ func chainRun(snap storage.Snapshot, chain Chain) Run {
 			}
 		}
 	}
-	return run
+	return run, nil
 }
 
 // planChain is the recovery preview of an interrupted chain. Like planRun it
 // reads committed state only.
-func planChain(snap storage.Snapshot, chain Chain) RecoveryAction {
-	run := chainRun(snap, chain)
-	pending, _ := pendingApprovals(snap, chain.ConversationID)
+func planChain(snap storage.Snapshot, chain Chain) (RecoveryAction, error) {
+	run, err := chainRun(snap, chain)
+	if err != nil {
+		return RecoveryAction{}, err
+	}
+	pending, err := pendingApprovals(snap, chain.ConversationID)
+	if err != nil && !errors.Is(err, storage.ErrCorrupt) {
+		return RecoveryAction{}, err
+	}
 	awaiting := false
 	for _, a := range pending {
 		if a.RunID == chain.RunID {
@@ -2186,7 +2392,10 @@ func planChain(snap storage.Snapshot, chain Chain) RecoveryAction {
 	}
 	a := planRun(run, awaiting)
 	a.Executor = executorTasks
-	gen, ok, _ := read[Task](snap, taskKey(chain.Task))
+	gen, ok, err := read[Task](snap, taskKey(chain.Task))
+	if err != nil && !errors.Is(err, storage.ErrCorrupt) {
+		return RecoveryAction{}, err
+	}
 	if ok && !run.AbortRequested && !awaiting && run.Phase == "request" {
 		if gen.Effect == effectStarted {
 			a.Action, a.Detail = "resend", fmt.Sprintf("the model request of turn %d attempt %d may have been sent; it is sent again and the earlier attempt's usage is recorded as unknown", run.Turn, run.Attempt)
@@ -2194,7 +2403,27 @@ func planChain(snap storage.Snapshot, chain Chain) RecoveryAction {
 			a.Action, a.Detail = "continue", "the next model request has not started"
 		}
 	}
-	return a
+	if ok {
+		_, cp, err := decodeGeneration(gen)
+		if err == nil {
+			for _, ref := range cp.Calls {
+				parent, found, err := read[Task](snap, taskKey(ref.Task))
+				if err != nil && !errors.Is(err, storage.ErrCorrupt) {
+					return RecoveryAction{}, err
+				}
+				if found {
+					_, intent, _ := decodeTool(parent)
+					replay := parent.Effect == "" || (intent.Replay != core.ReplayNever && intent.Replay != "")
+					children, safe := nestedRecovery(snap, parent, replay)
+					a.Nested = append(a.Nested, children...)
+					if !safe {
+						a.Automatic = false
+					}
+				}
+			}
+		}
+	}
+	return a, nil
 }
 
 func chainAttempt(t Task) int {
@@ -2243,7 +2472,7 @@ func (s *Service) stepTasks(ctx context.Context, conversationID string) (Run, bo
 		return Run{}, false, err
 	}
 	sched := x.Scheduler(reg)
-	sched.Filter = func(snap storage.Snapshot, t Task) bool {
+	sched.FilterContext = func(ctx context.Context, snap storage.Snapshot, t Task) (bool, error) {
 		return ownedBy(snap, t.ConversationID, conversationID)
 	}
 	// Step returns only after every invocation it started has returned, so
@@ -2258,7 +2487,10 @@ func (s *Service) stepTasks(ctx context.Context, conversationID string) (Run, bo
 		if err != nil {
 			return last, did, err
 		}
-		run, _, _ := read[Run](snap, runKey(conversationID))
+		run, _, err := read[Run](snap, runKey(conversationID))
+		if err != nil && !errors.Is(err, storage.ErrCorrupt) {
+			return last, did, err
+		}
 		return run, false, cause
 	}
 	for {
@@ -2270,20 +2502,24 @@ func (s *Service) stepTasks(ctx context.Context, conversationID string) (Run, bo
 		if err != nil {
 			return last, did, err
 		}
-		queued, err := snap.Page("queue/"+conversationID+"/", "", 1)
+		queued, err := storage.Page(context.Background(), snap, "queue/"+conversationID+"/", "", 1)
 		if err != nil {
 			return last, did, err
 		}
 		if active {
-			last, did = chainRun(snap, chain), true
+			if last, err = chainRun(snap, chain); err != nil {
+				return last, did, err
+			}
+			did = true
 		}
-		if !active && len(queued) == 0 && !liveTasks(snap, conversationID) {
+		live, err := liveTasks(snap, conversationID)
+		if err != nil {
+			return last, did, err
+		}
+		if !active && len(queued) == 0 && !live {
 			if did {
-				// Report the settled chain from its generation task.
-				if t, ok, _ := read[Task](snap, taskKey(lastGeneration(snap, conversationID))); ok {
-					if run, ok := settledRun(t); ok && run.ID == last.ID {
-						last = run
-					}
+				if last, err = settledStepRun(snap, conversationID, last); err != nil {
+					return last, did, err
 				}
 			}
 			return last, did, nil
@@ -2301,6 +2537,19 @@ func (s *Service) stepTasks(ctx context.Context, conversationID string) (Run, bo
 		if n > 0 {
 			continue
 		}
+		// Parents blocked on a nested approval hold no worker but keep the
+		// scheduler busy. When every ancestor of the waiting call can replay,
+		// release them and report the parked state like a top-level call. The
+		// committed child reuses its approval when the parent replays.
+		if sched.parkedOnly() {
+			if fresh, err := s.r.store.Snapshot(ctx); err == nil && nestedApprovalReleasable(fresh, conversationID) {
+				sched.cancelActive()
+				if err := sched.Join(ctx); err != nil {
+					return last, true, err
+				}
+				return last, true, ErrAwaitingApproval
+			}
+		}
 		if sched.idle() {
 			// Decide on state committed after this tick's invocations.
 			if fresh, err := s.r.store.Snapshot(ctx); err == nil && fresh.Revision() != snap.Revision() {
@@ -2309,12 +2558,18 @@ func (s *Service) stepTasks(ctx context.Context, conversationID string) (Run, bo
 			// A call whose outcome is unknown waits for reconciliation with
 			// backoff. Step returns so the caller can restore the receiver;
 			// the next Step or the host reconciles it.
-			if unresolvedCall(snap, conversationID) {
+			if unresolved, err := unresolvedCall(snap, conversationID); err != nil {
+				return last, true, err
+			} else if unresolved {
 				return last, true, fmt.Errorf("%w: reconciliation pending", core.ErrToolOutcomeUnknown)
 			}
 			// A pending human decision parks the call. Step returns instead
 			// of waiting for a human; the decision's commit resumes it.
-			if pending, _ := pendingApprovals(snap, conversationID); len(pending) > 0 {
+			pending, err := pendingApprovals(snap, conversationID)
+			if err != nil && !errors.Is(err, storage.ErrCorrupt) {
+				return last, true, err
+			}
+			if len(pending) > 0 {
 				return last, true, ErrAwaitingApproval
 			}
 			if wake.IsZero() && active {
@@ -2328,46 +2583,79 @@ func (s *Service) stepTasks(ctx context.Context, conversationID string) (Run, bo
 	}
 }
 
+// settledStepRun reports the latest committed completion when Step has driven
+// work to idle. A continuation may finish between observations of its chain.
+func settledStepRun(snap storage.Snapshot, conversationID string, last Run) (Run, error) {
+	id, err := lastGeneration(snap, conversationID)
+	if err != nil {
+		return last, err
+	}
+	t, ok, err := read[Task](snap, taskKey(id))
+	if err != nil && !errors.Is(err, storage.ErrCorrupt) {
+		return last, err
+	}
+	if ok {
+		if run, ok := settledRun(t); ok {
+			return run, nil
+		}
+	}
+	return last, nil
+}
+
 // lastGeneration returns the newest generation task of a conversation.
-func lastGeneration(snap storage.Snapshot, conversationID string) string {
+// Corrupt rows are skipped as before. Read failures are returned.
+func lastGeneration(snap storage.Snapshot, conversationID string) (string, error) {
 	var newest Task
-	_ = pageAll(snap, "task-conversation/"+conversationID+"/", func(row storage.Record) error {
+	err := pageAll(snap, "task-conversation/"+conversationID+"/", func(row storage.Record) error {
 		var id string
 		if json.Unmarshal(row.Value, &id) != nil {
 			return nil
 		}
-		t, ok, _ := read[Task](snap, taskKey(id))
+		t, ok, err := read[Task](snap, taskKey(id))
+		if err != nil && !errors.Is(err, storage.ErrCorrupt) {
+			return err
+		}
 		if ok && t.Kind == TaskKindGeneration && (newest.ID == "" || t.Created.After(newest.Created) || t.Created.Equal(newest.Created) && t.Revision > newest.Revision) {
 			newest = t
 		}
 		return nil
 	})
-	return newest.ID
+	if err != nil && !errors.Is(err, storage.ErrCorrupt) {
+		return "", err
+	}
+	return newest.ID, nil
 }
 
 // ownedBy reports whether conversation id is root or owned, transitively,
-// by a conversation in root's tree.
-func ownedBy(snap storage.Snapshot, id, root string) bool {
+// by a conversation in root's tree. A failed read is an error, so a remote
+// failure never silently drops a task from the caller's tree.
+func ownedBy(snap storage.Snapshot, id, root string) (bool, error) {
 	seen := map[string]bool{}
 	for id != "" && !seen[id] {
 		if id == root {
-			return true
+			return true, nil
 		}
 		seen[id] = true
 		c, err := conversation(snap, id)
-		if err != nil || c.Owner == nil {
-			return false
+		if err != nil {
+			if isReadFailure(err) {
+				return false, err
+			}
+			return false, nil
+		}
+		if c.Owner == nil {
+			return false, nil
 		}
 		id = c.Owner.ConversationID
 	}
-	return false
+	return false, nil
 }
 
 // pageAll visits every record under prefix in key order, page by page.
 func pageAll(snap storage.Snapshot, prefix string, visit func(storage.Record) error) error {
 	after := ""
 	for {
-		page, err := snap.Page(prefix, after, 500)
+		page, err := storage.Page(context.Background(), snap, prefix, after, 500)
 		if err != nil {
 			return err
 		}
@@ -2385,38 +2673,59 @@ func pageAll(snap storage.Snapshot, prefix string, visit func(storage.Record) er
 
 // liveTasks reports whether a conversation has an unpublished background
 // summary still running, which Step waits for so its result is durable.
-func liveTasks(snap storage.Snapshot, conversationID string) bool {
-	id, ok, _ := read[string](snap, backgroundKey(conversationID))
-	if !ok {
-		return false
+func liveTasks(snap storage.Snapshot, conversationID string) (bool, error) {
+	id, ok, err := read[string](snap, backgroundKey(conversationID))
+	if isReadFailure(err) {
+		return false, err
 	}
-	t, ok, _ := read[Task](snap, taskKey(id))
-	return ok && t.State != "terminal"
+	if !ok {
+		return false, nil
+	}
+	t, ok, err := read[Task](snap, taskKey(id))
+	if isReadFailure(err) {
+		return false, err
+	}
+	return ok && t.State != "terminal", nil
+}
+
+// isReadFailure distinguishes a storage read failure from a missing or
+// malformed record, which callers already treat as data.
+func isReadFailure(err error) bool {
+	return err != nil && !errors.Is(err, storage.ErrCorrupt) && !errors.Is(err, ErrNotFound)
 }
 
 // unresolvedCall reports whether a tool call of the conversation's active
 // chain is parked on an unknown outcome.
-func unresolvedCall(snap storage.Snapshot, conversationID string) bool {
-	chain, ok, _ := read[Chain](snap, chainKey(conversationID))
-	if !ok {
-		return false
+func unresolvedCall(snap storage.Snapshot, conversationID string) (bool, error) {
+	chain, ok, err := read[Chain](snap, chainKey(conversationID))
+	if isReadFailure(err) {
+		return false, err
 	}
-	gen, ok, _ := read[Task](snap, taskKey(chain.Task))
 	if !ok {
-		return false
+		return false, nil
+	}
+	gen, ok, err := read[Task](snap, taskKey(chain.Task))
+	if isReadFailure(err) {
+		return false, err
+	}
+	if !ok {
+		return false, nil
 	}
 	_, cp, err := decodeGeneration(gen)
 	if err != nil {
-		return false
+		return false, nil
 	}
 	for _, ref := range cp.Calls {
-		t, ok, _ := read[Task](snap, taskKey(ref.Task))
+		t, ok, err := read[Task](snap, taskKey(ref.Task))
+		if isReadFailure(err) {
+			return false, err
+		}
 		if !ok || t.State != "waiting" || t.Effect != effectStarted {
 			continue
 		}
 		if _, tcp, err := decodeTool(t); err == nil && tcp.Unresolved > 0 {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }

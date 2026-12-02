@@ -8,6 +8,7 @@ import (
 
 	"github.com/patriceckhart/zot/packages/agent/codemode"
 	"github.com/patriceckhart/zot/packages/agent/tools"
+	"github.com/patriceckhart/zot/packages/core"
 	"github.com/patriceckhart/zot/packages/tui"
 	"golang.org/x/term"
 )
@@ -37,25 +38,30 @@ type Args struct {
 	Model    string
 	APIKey   string
 
-	// inheritedCredential is populated only by swarm-agent mode from
-	// the supervisor's stdin. It is never accepted as a CLI argument.
-	inheritedCredential string
-	inheritedAuthMethod string
-	inheritedAccountID  string
+	// inheritedCredential is supplied by swarm supervisors or continuous
+	// host connections. It is never accepted as a CLI argument.
+	inheritedCredential         string
+	inheritedAuthMethod         string
+	inheritedAccountID          string
+	inheritedCredentialResolved bool // also reuse explicitly empty/keyless credentials
+	skipModelDiscovery          bool // continuous hosts own selected-provider discovery
 
 	BaseURL      string // override provider base URL (for tests/self-hosted)
 	SystemPrompt string
 	// SystemPromptSet records whether --system-prompt was provided. An empty
 	// value is an intentional override, distinct from leaving the flag absent.
-	SystemPromptSet    bool
-	AppendSystemPrompt []string
-	Reasoning          string
-	Temperature        *float32
+	SystemPromptSet        bool
+	AppendSystemPrompt     []string
+	AppendCompactionPrompt []string
+	ShowReasoning          bool
+	Reasoning              string
+	Temperature            *float32
 
-	Continue bool
-	Resume   bool
-	Session  string
-	NoSess   bool
+	Continue    bool
+	Resume      bool
+	Session     string
+	SessionName string
+	NoSess      bool
 
 	// Continuous attaches the interactive TUI to a running
 	// `zot continuous serve` host instead of executing in-process. The
@@ -65,9 +71,12 @@ type Args struct {
 	// shared secret for token-protected hosts.
 	Continuous          string
 	ContinuousWorkspace string
-	ContinuousToken     string
-	ContinuousTokenFile string
-	ContinuousTLSCA     string
+	// ContinuousConversation attaches to one existing conversation by ID,
+	// such as a fork or an owned subagent, instead of a workspace root.
+	ContinuousConversation string
+	ContinuousToken        string
+	ContinuousTokenFile    string
+	ContinuousTLSCA        string
 
 	CWD              string
 	NoTools          bool
@@ -87,6 +96,10 @@ type Args struct {
 	// run. --ext PATH still works (explicit beats implicit) so you
 	// can run "with only this one extension" via --no-ext --ext PATH.
 	NoExt bool
+
+	// NoMCP skips built-in MCP server loading. --no-ext does not imply it,
+	// because MCP is part of zot rather than an installed extension.
+	NoMCP bool
 
 	// NoSkill disables ALL skill discovery for this run, including
 	// the built-in skills compiled into the binary. The system
@@ -126,10 +139,11 @@ type Args struct {
 	// are still written for modes other than bash ask.
 	Yes bool
 
-	ListModels bool
-	Help       bool
-	Version    bool
-	StatsPath  string // write print-mode generation statistics as JSON
+	ListModels     bool
+	ListModelsJSON bool // print the picker-visible catalog as JSON and exit
+	Help           bool
+	Version        bool
+	StatsPath      string // write print-mode generation statistics as JSON
 
 	Prompt string // concatenated positional args
 
@@ -197,6 +211,12 @@ func ParseArgs(in []string) (Args, error) {
 				return a, err
 			}
 			a.ContinuousWorkspace = v
+		case "--continuous-conversation":
+			v, err := want(&i, arg)
+			if err != nil {
+				return a, err
+			}
+			a.ContinuousConversation = v
 		case "--continuous-token":
 			v, err := want(&i, arg)
 			if err != nil {
@@ -225,6 +245,8 @@ func ParseArgs(in []string) (Args, error) {
 			a.CodemodeMode = "only"
 		case "--list-models":
 			a.ListModels = true
+		case "--list-models-json":
+			a.ListModelsJSON = true
 		case "--experimental-oauth":
 			// deprecated: subscription login is always available.
 			// accepted silently for backwards compatibility.
@@ -265,6 +287,12 @@ func ParseArgs(in []string) (Args, error) {
 				return a, err
 			}
 			a.AppendSystemPrompt = append(a.AppendSystemPrompt, v)
+		case "--append-compaction-prompt":
+			v, err := want(&i, arg)
+			if err != nil {
+				return a, err
+			}
+			a.AppendCompactionPrompt = append(a.AppendCompactionPrompt, v)
 		case "--ext", "-e":
 			v, err := want(&i, arg)
 			if err != nil {
@@ -276,6 +304,8 @@ func ParseArgs(in []string) (Args, error) {
 			a.Exts = append(a.Exts, v)
 		case "--no-ext", "--no-extensions":
 			a.NoExt = true
+		case "--no-mcp":
+			a.NoMCP = true
 		case "--no-skill", "--no-skills":
 			a.NoSkill = true
 		case "--no-context-files", "-nc":
@@ -289,6 +319,8 @@ func ParseArgs(in []string) (Args, error) {
 			a.NoYolo = true
 		case "-y", "--yes":
 			a.Yes = true
+		case "--show-reasoning":
+			a.ShowReasoning = true
 		case "--reasoning":
 			v, err := want(&i, arg)
 			if err != nil {
@@ -317,6 +349,15 @@ func ParseArgs(in []string) (Args, error) {
 				return a, err
 			}
 			a.StatsPath = v
+		case "-s", "--session-name":
+			v, err := want(&i, arg)
+			if err != nil {
+				return a, err
+			}
+			a.SessionName, err = core.NormalizeSessionAlias(v)
+			if err != nil {
+				return a, err
+			}
 		case "--session":
 			v, err := want(&i, arg)
 			if err != nil {
@@ -369,13 +410,24 @@ func ParseArgs(in []string) (Args, error) {
 		a.Prompt = strings.Join(positional, " ")
 	}
 
+	if a.SessionName != "" && a.Mode == ModeRPC {
+		return a, fmt.Errorf("--session-name is not supported in rpc mode, where the client owns persistence")
+	}
+	if a.SessionName != "" && (a.Session != "" || a.Continue || a.Resume || a.NoSess) {
+		return a, fmt.Errorf("--session-name cannot be combined with --session, --continue, --resume, or --no-session")
+	}
 	if a.Continuous != "" {
 		if a.Mode != ModeInteractive {
 			return a, fmt.Errorf("--continuous attaches the interactive TUI and cannot be combined with print, stream, json, or rpc modes")
 		}
-		if a.Continue || a.Resume || a.Session != "" {
+		if a.Continue || a.Resume || a.Session != "" || a.SessionName != "" {
 			return a, fmt.Errorf("--continuous uses the host's store; session flags do not apply")
 		}
+		if a.ContinuousConversation != "" && a.ContinuousWorkspace != "" {
+			return a, fmt.Errorf("use --continuous-workspace or --continuous-conversation, not both")
+		}
+	} else if a.ContinuousConversation != "" {
+		return a, fmt.Errorf("--continuous-conversation requires --continuous")
 	}
 	if a.StatsPath != "" && a.Mode != ModePrint {
 		return a, fmt.Errorf("--stats requires -p or --print")
@@ -468,6 +520,11 @@ func printHelp(out *os.File, version string) {
 		row{"zot --json \"prompt\"", "newline-delimited json events, exit"},
 		row{"zot rpc", "json-rpc loop on stdin/stdout (see docs/rpc.md)"},
 	)
+	section("authentication",
+		row{"zot auth set <provider>", "save an API key from a hidden terminal prompt"},
+		row{"zot auth set <provider> --stdin", "save an API key from redirected stdin"},
+		row{"zot auth --help", "headless API-key setup and credential storage"},
+	)
 	section("extensions",
 		row{"zot ext list", "list installed extensions"},
 		row{"zot ext install <path|url>", "install into $ZOT_HOME/extensions/"},
@@ -488,7 +545,7 @@ func printHelp(out *os.File, version string) {
 		row{"zot continuous run --resume --store <dir>", "continue an interrupted run"},
 		row{"zot continuous serve --store <dir>", "host a store for attachable clients"},
 		row{"zot continuous attach \"<prompt>\" --socket <path> --workspace <id>", "submit to a running host"},
-		row{"zot --continuous <socket|host:port> [--continuous-workspace <id>]", "interactive TUI attached to a running host"},
+		row{"zot --continuous <socket|host:port> [--continuous-workspace <id> | --continuous-conversation <id>]", "interactive TUI attached to a running host"},
 		row{"zot continuous --help", "import/export, inspection, backup and restore"},
 	)
 	section("telegram",
@@ -507,6 +564,7 @@ func printHelp(out *os.File, version string) {
 		row{"--api-key KEY", "api key for this run (env / auth.json fallback)"},
 		row{"--base-url URL", "override provider api base url"},
 		row{"--insecure", "skip TLS certificate verification (for self-signed-cert endpoints)"},
+		row{"--show-reasoning", "show live and saved reasoning (also opt in to JSON/RPC reasoning events)"},
 		row{"--reasoning off|minimum|low|medium|high|xhigh|max", "set reasoning level on supported models"},
 		row{"--temperature N", "sampling temperature, 0 to 2 (omit for provider default)"},
 	)
@@ -514,9 +572,11 @@ func printHelp(out *os.File, version string) {
 		row{"--stats PATH", "write print-mode generation stats as json"},
 		row{"--system-prompt TEXT", "replace the default system prompt"},
 		row{"--append-system-prompt TEXT", "append to the system prompt (repeatable)"},
+		row{"--append-compaction-prompt TEXT", "append compaction instructions (repeatable)"},
 		row{"-c, --continue", "continue the most recent session for this cwd"},
 		row{"-r, --resume", "pick a session to resume"},
 		row{"--session PATH", "resume a specific session file"},
+		row{"-s, --session-name NAME", "create or resume a named session for this cwd"},
 		row{"--no-session", "do not read or write a session file"},
 	)
 	section("workspace, tools, skills",
@@ -528,12 +588,14 @@ func printHelp(out *os.File, version string) {
 		row{"--no-yolo", "ask before running every tool call"},
 		row{"-y, --yes", "accept zot run consent without prompting"},
 		row{"--no-ext", "skip extension discovery for this run"},
+		row{"--no-mcp", "skip built-in MCP servers for this run"},
 		row{"--no-skill", "skip all skill discovery for this run"},
 		row{"--no-context-files, -nc", "skip AGENTS.md discovery for this run"},
 	)
 	section("misc",
 		row{"--max-steps N", "agent loop iteration cap (default: unlimited)"},
 		row{"--list-models", "print known models and exit"},
+		row{"--list-models-json", "print the picker-visible catalog as JSON and exit"},
 		row{"-h, --help", "show this help"},
 		row{"-v, --version", "show version info"},
 	)

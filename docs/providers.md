@@ -22,15 +22,77 @@ zot applies this setting at startup. Existing `HTTP_PROXY`, `HTTPS_PROXY`, `http
 
 Use `/login` in interactive mode. Type in either provider picker to filter the list by provider ID or display name.
 
-- `api key`: stores an API key in `$ZOT_HOME/auth.json` when the provider uses a normal key.
+- `api key`: accepts a key directly in a masked terminal input, validates it where supported, and saves it in `$ZOT_HOME/auth.json`. No browser or local web server is required.
 - `subscription`: stores OAuth credentials for subscription-backed providers.
 
-Use `/logout` to remove stored credentials.
+If no agent is active and no provider, model, or connection override was specified, a successful `/login` to a custom provider starts an agent with that provider's default model. Logging in does not switch the model in an active session.
+
+Use `/logout` to choose stored credentials to remove, or `/logout <provider>` to remove a specific provider's credentials. This also works for custom providers removed from `models.json`. Use `/logout all` to remove all stored provider credentials, including custom providers.
 
 Some providers need more than a single pasted key. For those providers,
-`/login` shows setup instructions instead of opening a localhost browser form.
-This avoids broken browser flows in SSH, containers, and `kubectl exec`
-sessions.
+`/login` shows setup instructions instead of accepting a generic API key.
+llama.cpp and LM Studio ask for a server URL and an optional masked key.
+
+### Headless and SSH authentication
+
+API-key login works directly over SSH: run `zot`, enter `/login`, choose
+`api key`, select a provider, and paste the key into the hidden input.
+Enter validates and saves the key. Esc or Ctrl+C cancels pending validation.
+The input is cleared after submission or cancellation. Existing credentials
+are retained if validation fails. Providers without a supported probe,
+including configured custom providers, save the key without remote validation.
+
+For a terminal-only setup without starting the TUI:
+
+```bash
+zot auth set anthropic
+```
+
+The command reads the key without echoing it. In scripts, use explicit stdin
+input instead of putting the secret in arguments or shell history:
+
+```bash
+zot auth set anthropic --stdin < /path/to/protected-api-key.txt
+op read op://Work/OpenAI/credential | zot auth set openai --stdin
+```
+
+`--stdin` requires redirected input and reads until EOF, with a 64 KiB limit.
+Whitespace around the key is removed. Empty keys, embedded newlines, and NUL
+bytes are rejected. Both forms use the same validation and credential store
+as `/login`. The command exits nonzero on failure and does not print the key.
+It replaces any stored command-backed key for that provider. Credential files
+use mode 0600 on platforms that support Unix permissions. Custom providers
+must be configured in `$ZOT_HOME/models.json` first. This command stores only
+the key, not AWS profiles, server URLs, project IDs, or account settings.
+Run `zot auth --help` for usage.
+
+Subscription flows depend on the provider:
+
+- **Anthropic:** choose `copy code (headless / SSH)` to use the hosted
+  copy-code page without a local callback server. Open the authorization link
+  on your own computer and paste the returned code into zot.
+- **OpenAI/Codex:** use the browser authorization link on your own computer.
+  If the final localhost page fails to load, copy the full redirect URL from
+  the address bar and paste it into the same zot login dialog. This completes
+  the original transaction, including its PKCE and state checks. The callback
+  port must still be available on the host running zot.
+- **Kimi, xAI, GitHub Copilot:** use their device-code flows. Complete approval
+  on another device while zot waits, with no loopback tunnel needed.
+
+Browser callback flows already have fixed ports: Anthropic uses `53692` and
+OpenAI/Codex uses `1455`. If you prefer callback forwarding, establish the
+appropriate tunnel from your own computer before starting login:
+
+```bash
+ssh -L 53692:localhost:53692 user@host
+ssh -L 1455:localhost:1455 user@host
+```
+
+Use only the tunnel for the provider you are signing into, then run zot on
+that host. No `--auth-port` flag is needed or provided. OAuth redirect ports
+are part of the provider's registered client configuration and cannot be
+changed arbitrarily. Authorization links, codes, and redirect URLs are
+sensitive. Do not share them or reuse them in a different login transaction.
 
 ### Command-backed API keys
 
@@ -114,11 +176,12 @@ use Chat Completions without `reasoning_effort`; their reasoning is managed by t
 endpoint. All three routes send user/agent initiator metadata and image-request
 headers where appropriate.
 
-As of September 22, 2026, the catalog includes 30 public chat models: Claude
+The catalog includes 33 public chat models: Claude
 Fable 5/5.1, Haiku 4.5, Opus 4.7/4.8/4.8 Fast/5/5.5, Sonnet 5, Gemini
-3.5/3.6/3.7/3.8 Flash, GPT-5 mini, GPT-5.3-Codex, GPT-5.4/5.4 mini/5.5,
-GPT-5.6 Luna/Sol/Terra, GPT-6 Astra/Luna/Sol, Grok 4.5/4.6, Kimi K2.7 Code/K3,
-and MAI-Code-1-Flash/1.1-Flash. MAI-Code-1-Flash uses the public picker ID
+3.5/3.6/3.7/3.8 Flash and Gemini 4 Argon, GPT-5 mini, GPT-5.3-Codex, GPT-5.4/5.4 mini/5.5,
+GPT-5.6 Luna/Sol/Terra, GPT-6 Astra/Luna/Sol, GPT-6.1 Sol/Terra, Grok 4.5/4.6, Kimi K2.7 Code/K3,
+and MAI-Code-1-Flash/1.1-Flash.
+MAI-Code-1-Flash uses the public picker ID
 `mai-code-1-flash-picker` and is scheduled to retire on September 10, 2026.
 
 Internal search, execution, and compaction models are not chat choices.
@@ -126,6 +189,22 @@ GPT-5.4 nano is excluded because GitHub offers it in the Codex VS Code
 extension, not Copilot Chat. New entries use Copilot-specific limits and token
 prices from [models.dev](https://models.dev); these are not a quote for your
 subscription bill. Existing zero-priced entries do not imply unlimited free use.
+
+The new choices use IDs `gemini-4-argon`, `gpt-6.1-sol`, and
+`gpt-6.1-terra`, for example:
+
+```bash
+zot --provider github-copilot --model gemini-4-argon
+```
+
+Gemini 4 Argon uses Chat Completions with endpoint-managed reasoning.
+Its bundled API context/output limits are 1,048,576/65,536 tokens,
+from models.dev. Copilot CLI may display a smaller usable context budget.
+All choices remain subject to account availability and policy.
+
+MAI-Code-2 previews are not bundled because their Copilot limits and pricing
+have not been verified. Add an entry through `$ZOT_HOME/models.json` only
+with metadata verified for your account rather than predecessor defaults.
 
 Claude Fable models have different data-retention terms: Anthropic retains
 prompts and outputs by default for safety classifiers. Eligible enterprises
@@ -138,6 +217,27 @@ Sonnet 4.6 is also excluded from the general catalog: GitHub retired it on
 September 1, 2026, except for individual annual Copilot Pro and Pro+ subscribers.
 Eligible subscribers can add it through `$ZOT_HOME/models.json`.
 See [GitHub's model retirement history and plan exceptions](https://docs.github.com/en/copilot/reference/ai-models/supported-models#model-retirement-history).
+
+## Claude Fable 5.2
+
+Select the bundled Anthropic model with:
+
+```bash
+zot --provider anthropic --model claude-fable-5-2
+```
+
+Claude Fable 5.2 accepts text and images, has a 1,000,000-token context
+window, and supports up to 128,000 output tokens. Prices per million tokens
+are $8 input, $40 output, $0.20 cache reads, and $10 cache writes.
+
+Thinking is always adaptive. Available effort levels are `low`, `medium`,
+`high`, `xhigh`, and `max`. Off and minimum settings resolve to low.
+Anthropic Messages requests send effort in a trailing system message with
+the required output-config and thinking-binding beta headers. Top-level
+effort stays fixed at low. Signed Claude thinking blocks are not replayed,
+and historical effort settings are not persisted. API-key and subscription
+OAuth requests use the same model configuration, subject to account access.
+Server-side fallback to a different model is not requested.
 
 ## GPT-6 models
 
@@ -159,12 +259,58 @@ Subscription access depends on your plan, rollout, and organization policy.
 Catalog availability does not grant access.
 
 GPT-6.1 Sol (`gpt-6.1-sol`) is available in zot with `openai`,
-`openai-responses`, and `openai-codex`, subject to account access. It uses the
-Responses API, supports `low` through `max` reasoning and up to 128,000 output
-tokens. Zot currently uses a 272,000-token context window for these entries.
+`openai-responses`, `openai-codex`, and `github-copilot`, subject to account access
+and Copilot model policy. It uses the Responses API, supports `low` through
+`max` reasoning and up to 128,000 output tokens. The context window is 272,000
+tokens for API-key providers, 500,000 for Codex, and 1,050,000 for Copilot.
 Standard per-million-token prices are $2 input, $10 output, $0.10 cache reads,
 and $2.50 cache writes. Prompts above 272,000 input tokens use the long-context
-price tier. GPT-6.1 Sol is not listed for GitHub Copilot in zot.
+price tier. Copilot's `/model` picker only shows models enabled in the account's
+model listing.
+
+GPT-6.1 Terra (`gpt-6.1-terra`) is available with `openai`, `openai-responses`,
+`openai-codex`, `azure-openai-responses`, and `github-copilot`, subject to account,
+deployment, and Copilot model policy access. It uses Responses with a
+272,000-token context window for API-key providers, 500,000 for Codex, and
+1,050,000 for Copilot, and up to 128,000 output tokens. Reasoning supports
+`off` (sent as `none`) and `low` through `max`. Standard per-million-token prices
+are $1 input, $5 output, $0.05 cache reads, and $1.25 cache writes; above
+272,000 input tokens these become $2, $7.50, $0.10, and $2.50. These are
+API-equivalent estimates, not Copilot subscription invoices. Copilot's `/model`
+picker only shows it when enabled in the account's model listing.
+
+```bash
+zot --provider github-copilot --model gpt-6.1-terra
+```
+
+## GPT-6.2 models
+
+Select `gpt-6.2-sol` or `gpt-6.2-astra` with `openai`, `openai-responses`,
+`openai-codex`, or `azure-openai-responses`, subject to account or deployment
+access:
+
+```bash
+zot --provider openai-codex --model gpt-6.2-sol
+zot --provider openai --model gpt-6.2-astra
+```
+
+Both use the Responses API, accept text and images, and allow up to 128,000
+output tokens. Reasoning supports `low`, `medium`, `high`, `xhigh`, and `max`.
+Reasoning cannot be disabled, so `off` and `minimum` are clamped to `low`.
+Existing provider defaults are unchanged.
+
+OpenAI API-key entries use a 272,000-token context window. Codex uses 500,000
+for Sol and 272,000 for Astra. Azure entries use 1,050,000 tokens.
+Standard prices in USD per million tokens are:
+
+| Model | Input | Output | Cache read | Cache write |
+|---|---|---|---|---|
+| GPT-6.2 Sol | $2 | $10 | $0.10 | $2.50 |
+| GPT-6.2 Astra | $8 | $40 | $0.40 | $10 |
+
+Above 272,000 input tokens, input and cache prices double and output prices
+increase by 50 percent. Subscription prices are API-equivalent estimates,
+not subscription invoices. Catalog availability does not grant model access.
 
 ## API-key providers
 
@@ -178,10 +324,14 @@ show instructions and should be configured with environment variables.
 | OpenAI | `OPENAI_API_KEY` | `openai` |
 | OpenAI Responses | `OPENAI_API_KEY` | `openai-responses` |
 | Kimi | `KIMI_API_KEY` or `MOONSHOT_API_KEY` | `kimi` |
-| Google Gemini | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | `google` |
+| Google Gemini (default model: `gemini-3.1-flash-lite`) | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | `google` |
 | DeepSeek | `DEEPSEEK_API_KEY` | `deepseek` |
 | Moonshot AI | `MOONSHOT_API_KEY` | `moonshotai` |
 | Moonshot AI China | `MOONSHOT_API_KEY` | `moonshotai-cn` |
+| Qwen Token Plan Team | `QWEN_TOKEN_PLAN_TEAM_API_KEY` or `QWEN_TOKEN_PLAN_API_KEY` | `qwen-token-plan` |
+| Qwen Token Plan Team CN | `QWEN_TOKEN_PLAN_TEAM_CN_API_KEY` or `QWEN_TOKEN_PLAN_CN_API_KEY` | `qwen-token-plan-cn` |
+| Qwen Token Plan Individual | `QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY` or `QWEN_TOKEN_PLAN_API_KEY` | `qwen-token-plan-individual` |
+| Qwen Token Plan Individual CN | `QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY` or `QWEN_TOKEN_PLAN_CN_API_KEY` | `qwen-token-plan-individual-cn` |
 | Groq | `GROQ_API_KEY` | `groq` |
 | xAI | `XAI_API_KEY` | `xai` |
 | Cerebras | `CEREBRAS_API_KEY` | `cerebras` |
@@ -190,6 +340,11 @@ show instructions and should be configured with environment variables.
 | OpenRouter | `OPENROUTER_API_KEY` | `openrouter` |
 | Gondola | `GONDOLA_API_KEY` | `gondola` |
 | Yolo-Auto | `YOLO_AUTO_API_KEY` | `yolo-auto` |
+| Cheaper Inference | `CHEAPER_INFERENCE_API_KEY` | `cheaperinference` |
+| Opper | `OPPER_API_KEY` | `opper` |
+| Runcrate | `RUNCRATE_API_KEY` | `runcrate` |
+| CloudGPU | `CLOUDGPU_API_KEY` | `cloudgpu` |
+| UberLLM | `UBERLLM_API_KEY` | `uberllm` |
 | Mistral | `MISTRAL_API_KEY` | `mistral` |
 | ZAI | `ZAI_API_KEY` | `zai` |
 | Xiaomi MiMo | `XIAOMI_API_KEY` | `xiaomi` |
@@ -206,6 +361,74 @@ show instructions and should be configured with environment variables.
 | Cloudflare Workers AI | `CLOUDFLARE_API_KEY` | `cloudflare-workers-ai` |
 | Cloudflare AI Gateway | `CLOUDFLARE_API_KEY` | `cloudflare-ai-gateway` |
 | Azure OpenAI Responses | `AZURE_OPENAI_API_KEY` | `azure-openai-responses` |
+
+xAI supports `grok-4.6` and `grok-4.7` through the Responses API:
+
+```sh
+zot --provider xai --model grok-4.7 -p "hello"
+```
+
+Both have a 500,000-token context window, text and image input, and reasoning
+levels `low`, `medium`, `high`, and `xhigh`. An unset or off reasoning setting
+omits the effort parameter and leaves xAI's default (`high`) in effect.
+Cost estimates use direct xAI pricing: $2 input, $6 output, and $0.50 cached
+input per million tokens below 200,000 prompt tokens. At or above 200,000
+prompt tokens, all three rates double. No maximum output limit is recorded
+because xAI's model pages do not publish one, so output length is left to the
+API. Gateway limits and pricing are separate.
+
+The xAI default remains `grok-4.5`, and older catalog IDs remain available.
+With an API key or OAuth credential, background catalog refresh queries
+`https://api.x.ai/v1/models` and adds chat model IDs and aliases to `/model`.
+Image generation, video, audio, and embedding models are excluded. Discovery
+reads published context lengths, token prices, long-context tiers, and reasoning
+capabilities. Known catalog metadata fills fields omitted by the endpoint.
+For new models without context metadata, zot uses a conservative 32,768-token
+estimate. Unpublished output limits stay unset. Unknown prices and capabilities
+are not inferred from other providers. Explicit
+[custom model configuration](#custom-providers-and-models) overrides discovery.
+
+xAI discovery runs even when the six-hour shared catalog cache is fresh. The
+last discovered metadata is cached for startup resolution, but failed refreshes
+or logout remove credential-scoped discovered entries, leaving built-in models
+as the offline fallback. Providers disabled in configuration are not queried,
+and background discovery never executes `api_key_command` credentials. OAuth
+accounts whose tokens cannot list models still work with the offline catalog.
+
+Explicit and saved xAI model IDs are preserved before discovery completes,
+including unlisted IDs. Unlisted models use Responses with the conservative
+context estimate, no invented output limit, and the API's default reasoning.
+The API validates these IDs, so typos produce an API error rather than silently
+switching to a different model. Cloud discovery is asynchronous, so one-shot
+model-list exports may not include newly discovered models yet.
+
+MiniMax defaults to `MiniMax-M3.1-Flash` in both direct regions, with
+`MiniMax-M3` as the other ordinary text choice. Saved legacy model IDs and
+explicit `models.json` entries still resolve. Flash always uses adaptive
+thinking: its effort levels are `low`, `medium`, `high`, `xhigh`, and `max`;
+an off or unset setting uses `max`, subject to explicit `reasoningLevelMap`
+overrides. M3 retains its separate on/off behavior. MiniMax thinking blocks
+are preserved for MiniMax replay, but omitted when switching to OpenAI
+Responses, Codex, or Gemini because their reasoning metadata is incompatible.
+The verified gateway Flash IDs are `minimax/minimax-m3.1-flash:free` on
+OpenRouter and `minimax-m3.1-flash-free` on OpenCode Zen. Other gateway
+MiniMax choices are limited to M3 where available; unrelated models remain
+unchanged. Gateway limits follow each gateway's catalog.
+
+OpenCode Zen routes catalog models through Chat Completions or Responses.
+OpenCode Go also supports Anthropic Messages models. Every Go wire sends
+`x-opencode-session` with a stable conversation ID. With `--no-session`, zot
+uses an in-memory ID without reading or writing a session file. Model switches
+preserve that ID within the same conversation.
+
+For OpenCode Go base URL overrides, Chat Completions and Responses use the
+supplied OpenAI API root. Anthropic Messages uses its sibling `/anthropic`
+root, replacing a trailing `/openai/v1` or `/v1`. The legacy `/zen/go/v1`
+root maps to `/inference/go/anthropic` on the same host.
+
+Go cost estimates include the published long-context pricing tiers for Claude
+Haiku 5.5, GPT 6 Luna, Grok 4.7, and Qwen3.7 Plus. DeepSeek estimates use
+off-peak prices and do not account for time-dependent peak pricing.
 
 When Gondola credentials are available, zot refreshes its public text-model
 catalog in the background and adds the discovered models to `/model`.
@@ -225,11 +448,161 @@ models and conservative limits instead of retaining the previous key's live
 metadata. Create a key at https://yolo-auto.com and see
 https://yolo-auto.com/docs for the API reference.
 
+## QwenCloud Token Plan
+
+Select the Team or Individual entry for your region under `/login` → **API key**, or set the corresponding environment variable above and run zot with `--provider` and the provider ID. Plan-specific variables take precedence over the shared variable for that region.
+
+International entries use the Singapore gateway. CN entries use the China gateway. The built-in text model catalog is filtered by plan and defaults to `qwen3.8-flash`. No `models.json` entry is needed.
+
+Use a Token Plan key, not a pay-as-you-go `DASHSCOPE_API_KEY`. Login stores the key without probing. The first model request verifies access.
+
+If you pass `--base-url`, explicitly select the Qwen provider you intend to use. Zot will not automatically select a Qwen Token Plan provider for an overridden endpoint.
+
+## OpenRouter
+
+OpenRouter is one of the API-key gateways in the table above. Its model list
+comes from the six-hour public catalog and is optionally refreshed with your
+key's presets. Every request zot sends to OpenRouter — chat, image generation,
+model and preset discovery, and `/login` key validation — carries the
+app-attribution headers OpenRouter documents at
+https://openrouter.ai/docs/app-attribution:
+
+| Header | Value |
+| --- | --- |
+| `HTTP-Referer` | `https://www.zot.sh` |
+| `X-OpenRouter-Title` | `zot` |
+| `X-Title` | `zot` |
+| `X-OpenRouter-Categories` | `cli-agent` |
+
+Requests are attributed when the provider is `openrouter` or when the request
+targets `openrouter.ai` (including subdomains), so a custom or `models.json`
+provider pointed at OpenRouter is attributed too. Other gateways never receive
+these headers. Attribution is metadata only; it never affects whether a
+request succeeds.
+
+- https://openrouter.ai/apps
+
 Example:
 
 ```bash
 export OPENROUTER_API_KEY=...
 zot --provider openrouter
+```
+
+## Cheaper Inference
+
+Use `CHEAPER_INFERENCE_API_KEY` or `/login` with provider `cheaperinference`.
+The offline default is `gpt-5.4-mini`. At startup, authenticated discovery
+adds the key's streaming Chat Completions models to `/model`, including
+published context/output limits, reasoning, vision, and token prices. Media,
+non-streaming, and Responses-only models are excluded from discovery.
+
+Discovery refreshes even when the shared catalog cache is fresh. Failed
+refreshes or logout remove previously discovered account entries, leaving the
+offline default and explicit `models.json` overrides available. Command-backed
+keys are not executed for background discovery.
+
+Explicit and saved model IDs are preserved before discovery finishes, including
+plain IDs such as `claude-fable-5`. Unknown IDs are validated by the gateway
+rather than replaced with another model. Without catalog metadata, requests
+use a conservative 4,096-token output limit. Use `models.json` to supply context
+limits and capabilities when discovery is unavailable. Cached token prices are
+estimates, not a quote for the route that ultimately serves a request.
+
+## Opper
+
+Use `OPPER_API_KEY` or `/login` with provider `opper`. Opper is an EU-hosted,
+OpenAI-compatible gateway at `https://api.opper.ai/v3/compat`. The offline
+default is `claude-sonnet-4-6`. At startup, authenticated discovery adds the
+key's tool-capable chat models to `/model` from Opper's model list, including
+published context/output limits, vision, reasoning, and token prices.
+Embedding models and models without tool calling are excluded.
+
+Bare names such as `claude-sonnet-4-6` are pools: Opper picks a provider per
+request. A `provider/model` ID such as `anthropic/claude-sonnet-4-6` pins one
+route. A pool reports the smallest limits of its members and the most
+expensive member's prices, so cached prices are an upper bound, not a quote.
+
+Discovery refreshes even when the shared catalog cache is fresh. Failed
+refreshes or logout remove previously discovered entries, leaving the offline
+default and explicit `models.json` overrides available. Explicit and saved
+model IDs are preserved before discovery finishes and are validated by the
+gateway. Without catalog metadata, requests use a conservative 4,096-token
+output limit. Keys come from https://platform.opper.ai.
+
+## Runcrate
+
+Use `RUNCRATE_API_KEY` or `/login` with provider `runcrate`. Runcrate is an
+OpenAI-compatible inference API at `https://api.runcrate.ai/v1`. Model IDs are
+`vendor/model`, and the offline default is `deepseek-ai/DeepSeek-V4.1-Flash`.
+
+Runcrate's model list is public. When a Runcrate key is configured, catalog
+discovery adds its tool-capable chat models to `/model`, including published
+context/output limits, vision, reasoning, and token prices. If the shared
+catalog cache has no Runcrate models, discovery runs even while that cache
+is fresh. Image, video, audio, and embedding models are excluded. The key
+probe uses the same list, so a mistyped key is reported by the first request
+rather than by `/login`.
+
+Explicit and saved `vendor/model` IDs are preserved before discovery finishes
+and are validated by the API. Without catalog metadata, requests use a
+conservative 4,096-token output limit. Keys come from
+https://www.runcrate.ai/dashboard/api-keys.
+
+```bash
+export RUNCRATE_API_KEY=...
+zot --provider runcrate --model zai-org/GLM-5.3
+```
+
+## CloudGPU
+
+Use `CLOUDGPU_API_KEY` or `/login` with provider `cloudgpu`. CloudGPU is an
+OpenAI-compatible inference API at `https://cloudgpu.app/v1`. The offline
+default is `deepseek-v4-flash`.
+
+CloudGPU's model list is public. When a CloudGPU key is configured, catalog
+discovery adds its chat models to `/model`. If the shared catalog cache has
+no CloudGPU models, discovery runs even while that cache is fresh. The
+`auto` alias and image, speech, and transcription models are excluded. The
+list does not publish context, output, vision, or reasoning metadata, so
+discovered models use a conservative 32,768-token context window, a
+4,096-token output limit, and text input. The key probe uses the same list,
+so a mistyped key is reported by the first request rather than by `/login`.
+
+Explicit and saved model IDs are preserved before discovery finishes and are
+validated by the API. Without catalog metadata, requests use a conservative
+4,096-token output limit. Keys come from https://cloudgpu.app/api/console.
+
+```bash
+export CLOUDGPU_API_KEY=...
+zot --provider cloudgpu --model glm-5.2
+```
+
+## UberLLM
+
+Use `UBERLLM_API_KEY` or `/login` with provider `uberllm`. UberLLM is an
+OpenAI-compatible gateway at `https://api.uberllm.dev/v1` with models from
+OpenAI, Anthropic, Google, DeepSeek, Qwen, GLM, Kimi and others. Model IDs are
+`vendor/model`, and the offline default is `deepseek/deepseek-v4-flash`.
+
+UberLLM's model list is public. When an UberLLM key is configured, catalog
+discovery adds its tool-capable chat models to `/model`, including published
+context/output limits, vision, reasoning, and token prices (including published
+cache-read and cache-write rates). If the shared catalog cache has no UberLLM
+models, discovery runs even while that cache is fresh. Models marked
+unavailable are excluded. The key probe uses the same
+list, so a mistyped key is reported by the first request rather than by
+`/login`.
+
+Explicit and saved `vendor/model` IDs are preserved before discovery finishes
+and are validated by the API. Without catalog metadata, requests use a
+conservative 4,096-token output limit. Keys come from
+https://uberllm.dev/signup, and per-model prices are listed at
+https://uberllm.dev/models.
+
+```bash
+export UBERLLM_API_KEY=...
+zot --provider uberllm --model anthropic/claude-sonnet-4.6
 ```
 
 ## Local LM Studio server
@@ -276,8 +649,10 @@ User entries take precedence over discovery.
 The discovered catalog stays in memory, separate from the six-hour cloud model
 cache and llama.cpp's entries. Failed refreshes retain the previous snapshot,
 and `/model` reports discovery errors while keeping other providers accessible.
-Use `/logout lmstudio` to remove the connection and stop discovery. Background
-refresh never executes API-key commands.
+Use `/logout lmstudio` to remove the connection and stop discovery. The selected
+provider and model remain saved, and zot can restart without the connection.
+Reconnect through `/login` or select another provider through `/model` before
+sending prompts. Background refresh never executes API-key commands.
 
 The existing coding loop, tools, permissions, and built-in provider pricing
 remain unchanged. For older builds without `LM Studio` in `/login`, the manual
@@ -330,6 +705,8 @@ export LLAMA_API_KEY=optional-secret
 
 If a key is configured, start the router with the same `--api-key` value. A server bound only to `127.0.0.1` normally does not need authentication.
 
+Use `/logout llama.cpp` to remove the saved connection. The selected provider and model remain saved, and zot can restart without the connection. Reconnect through `/login` or select another provider through `/model` before sending prompts. `LLAMA_BASE_URL` still overrides the saved connection. Non-interactive inference requires a configured server URL or an explicit `--base-url`.
+
 After login, `/llama` becomes visible. It shows model state, searches Hugging Face for GGUF repositories, offers available quantizations, reports download and load progress, and explicitly loads or unloads models. Press `d` on a router-downloaded cache model to ask the router to remove it after confirmation. Models discovered through `--models-dir` or a preset are not removable through the router API and must be deleted from their configured source. Some llama.cpp versions retain shared Hugging Face repository artifacts such as `mmproj` files after removing the selected GGUF; remove that repository's cache directory manually if those artifacts are no longer needed. `HF_TOKEN` raises Hugging Face API limits and may be required for repository metadata. For gated files, approve access first and provide the authorized token to the `llama-server` process because the router performs the download.
 
 Opening `/model` refreshes the router and displays its loaded models under provider `llama.cpp`. Unloaded models cannot handle inference and therefore remain exclusive to `/llama` until loaded. Inference is sent to the router's derived `/v1` endpoint.
@@ -373,8 +750,10 @@ Some Bedrock models require regional inference-profile IDs for on-demand
 throughput, such as `us.` or `eu.` prefixed model IDs. zot rewrites known
 families automatically where possible. Claude Opus 5 uses
 `global.anthropic.claude-opus-5`; zot maps the bare foundation-model ID to that
-global profile and supports its adaptive reasoning levels. Explicit profile IDs
-and ARNs are left unchanged.
+global profile and supports its adaptive reasoning levels. Amazon Ergo-1.0 is
+available only through the `us.` and `global.` inference profiles (no in-region
+invocation); zot maps the bare `amazon.ergo-1.0` ID to `global.amazon.ergo-1.0`.
+Explicit profile IDs and ARNs are left unchanged.
 
 ### Google Vertex AI
 
@@ -477,6 +856,45 @@ unknown `api` value falls back to `openai` with a warning.
 }
 ```
 
+### One gateway with multiple API formats
+
+Define a separate custom provider for each wire format a gateway exposes.
+The `api` setting belongs to the provider entry, not to an individual model;
+zot does not choose a wire format from a model ID. For example, A2Agent
+exposes Chat Completions, Responses, and Anthropic Messages at different
+paths:
+
+```json
+{
+  "providers": {
+    "a2agent-chat": {
+      "baseUrl": "https://a2agent.me/v1",
+      "api": "openai",
+      "models": [{ "id": "YOUR_CHAT_MODEL_ID" }]
+    },
+    "a2agent-responses": {
+      "baseUrl": "https://a2agent.me/v1",
+      "api": "openai-responses",
+      "models": [{ "id": "YOUR_RESPONSES_MODEL_ID" }]
+    },
+    "a2agent-messages": {
+      "baseUrl": "https://a2agent.me",
+      "api": "anthropic",
+      "models": [{ "id": "YOUR_MESSAGES_MODEL_ID" }]
+    }
+  }
+}
+```
+
+Use model IDs available to your key and supported by the chosen API format.
+The Anthropic entry uses the site root because zot appends `/v1/messages`;
+the other entries use `/v1`. Set the corresponding
+`A2AGENT_CHAT_API_KEY`, `A2AGENT_RESPONSES_API_KEY`, or
+`A2AGENT_MESSAGES_API_KEY` environment variable to an A2Agent key before
+selecting that entry. The same key can be used for multiple entries if its
+group permits the models and formats. This example describes configuration;
+it does not imply that every model supports every format or tool calling.
+
 Custom providers are first-class: they appear in `--list-models`, `/model`, and
 `/login`. `models.json` never stores secrets. If the endpoint requires a key,
 supply it through `/login`, `--api-key`, or a derived environment variable in
@@ -566,11 +984,14 @@ environment or `auth.json` is sent as a bearer token when present. A missing key
 is not an error because local servers commonly accept unauthenticated requests.
 Background refresh never executes an `api_key_command`; opening `/model` does.
 
-Only model IDs are read from the response. Discovered models default to a
-32,768 token context and 4,096 output tokens, have zero pricing, and no
-reasoning controls. IDs containing `embed` are skipped. Entries in the
-provider's `models` array override discovered metadata for the same ID, which
-is how to raise limits or enable reasoning for a specific model.
+Besides the model ID, zot reads a context length reported per model as
+`max_model_len` (vLLM, oMLX), `context_length`, or `context_window`.
+Without one, discovered models default to a 32,768 token context. Output is
+limited to 4,096 tokens, or the context length if smaller. Discovered models
+have zero pricing and no reasoning controls. IDs containing `embed` are
+skipped. Entries in the provider's `models` array override discovered metadata
+for the same ID, which is how to raise limits or enable reasoning for a
+specific model.
 
 The discovered list stays in memory, separate from the six-hour cloud model
 cache. A failed refresh keeps the previous snapshot for that provider and
@@ -582,6 +1003,20 @@ in `models.json`. The `/models` wire format is assumed to be OpenAI style
 `/model` also lists custom providers with a configured base URL and no key.
 `--list-models` prints the catalog before the background refresh completes,
 so discovered models may be missing there.
+
+`--list-models-json` exports the catalog filtered by the same provider availability
+check as `/model`. It prints a JSON array sorted by provider then model ID, with
+`provider`, `id`, `name`, `reasoning`, `context_window`, `max_output`, and `source`
+fields. An empty result is `[]`.
+
+Before exporting, it waits for discovery from registered LM Studio and llama.cpp
+servers and opted-in custom providers. Each of these three refresh stages has a
+three-second timeout, including one shared timeout for all custom providers.
+Failures are reported on stderr while stdout remains valid JSON with the
+available catalog entries. Cloud model metadata comes from the built-in catalog
+and disk cache, without waiting for cloud discovery. Credential commands are never
+executed for this export, so discovery requiring `api_key_command` is skipped.
+Models already in the catalog for those providers can still be listed.
 
 ## Credential resolution
 

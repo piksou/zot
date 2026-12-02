@@ -109,7 +109,7 @@ func TestAnthropicOAuthUsesCurrentClaudeCodeVersion(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected test server error")
 	}
-	if want := "claude-cli/2.1.280"; userAgent != want {
+	if want := "claude-cli/2.1.290"; userAgent != want {
 		t.Fatalf("user-agent = %q, want %q", userAgent, want)
 	}
 }
@@ -682,15 +682,15 @@ func TestGPT56CatalogEntries(t *testing.T) {
 		cacheRead  float64
 		cacheWrite float64
 	}{
-		{"openai", "gpt-5.6-luna", 272000, 1, 6, 0.1, 1.25},
-		{"openai", "gpt-5.6-sol", 272000, 5, 30, 0.5, 6.25},
-		{"openai", "gpt-5.6-terra", 272000, 2.5, 15, 0.25, 3.125},
-		{"openai-codex", "gpt-5.6-luna", 272000, 1, 6, 0.1, 1.25},
-		{"openai-codex", "gpt-5.6-sol", 272000, 5, 30, 0.5, 6.25},
-		{"openai-codex", "gpt-5.6-terra", 272000, 2.5, 15, 0.25, 3.125},
-		{"azure-openai-responses", "gpt-5.6-luna", 1050000, 1, 6, 0.1, 1.25},
-		{"azure-openai-responses", "gpt-5.6-sol", 1050000, 5, 30, 0.5, 6.25},
-		{"azure-openai-responses", "gpt-5.6-terra", 1050000, 2.5, 15, 0.25, 3.125},
+		{"openai", "gpt-5.6-luna", 272000, 0.2, 1.2, 0.02, 0.25},
+		{"openai", "gpt-5.6-sol", 272000, 4, 20, 0.4, 5},
+		{"openai", "gpt-5.6-terra", 272000, 2, 12, 0.2, 2.5},
+		{"openai-codex", "gpt-5.6-luna", 272000, 0.2, 1.2, 0.02, 0.25},
+		{"openai-codex", "gpt-5.6-sol", 272000, 4, 20, 0.4, 5},
+		{"openai-codex", "gpt-5.6-terra", 272000, 2, 12, 0.2, 2.5},
+		{"azure-openai-responses", "gpt-5.6-luna", 1050000, 0.2, 1.2, 0.02, 0.25},
+		{"azure-openai-responses", "gpt-5.6-sol", 1050000, 4, 20, 0.4, 5},
+		{"azure-openai-responses", "gpt-5.6-terra", 1050000, 2, 12, 0.2, 2.5},
 		{"vercel-ai-gateway", "openai/gpt-5.6-luna", 1050000, 1, 6, 0.1, 1.25},
 		{"vercel-ai-gateway", "openai/gpt-5.6-sol", 1050000, 5, 30, 0.5, 6.25},
 		{"vercel-ai-gateway", "openai/gpt-5.6-terra", 1050000, 2.5, 15, 0.25, 3.125},
@@ -721,7 +721,7 @@ func TestOpenCodeGoCatalog(t *testing.T) {
 		cacheRead float64
 	}{
 		{"gpt-5.6-luna", 1050000, 128000, 0.2, 1.2, 0.02},
-		{"grok-4.5", 500000, 500000, 2, 6, 0.3},
+		{"grok-4.6", 500000, 500000, 2, 6, 0.5},
 		{"kimi-k3", 1048576, 131072, 3, 15, 0.3},
 	}
 	for _, tc := range cases {

@@ -9,7 +9,8 @@ repeat an effect it cannot prove did not happen.
 
 It is **experimental**. The journal format, Go APIs, and host protocol are
 provisional. Ordinary zot workflows are unchanged. Everything is pure Go with no
-new dependencies.
+CGO or native client library. The optional [PostgreSQL backend](#postgresql-backend)
+links the pure Go `github.com/jackc/pgx/v5` driver.
 
 ## Quick start
 
@@ -50,6 +51,11 @@ The interactive TUI can attach to the same host:
 zot --continuous ./continuous-store/host.sock --continuous-workspace main
 ```
 
+`--continuous-conversation <id>` attaches to one existing conversation by ID
+instead, such as a fork or an owned subagent. It never creates or
+reconfigures a conversation, cannot be combined with
+`--continuous-workspace`, and fails when the ID is unknown.
+
 Prompts are submitted to the host, committed entries are rendered as they
 land, the status bar shows `attached: host.sock`, and closing the TUI detaches
 without cancelling the run. Session files are disabled: the store is the
@@ -68,7 +74,8 @@ attached drivers replay missed committed results before reporting completion,
 even if the host settled the submission while its watch was disconnected. If the
 host connection itself closes, the TUI reports that live updates stopped.
 Reconnect the TUI to resume, connections are not automatically redialed.
-A newly attached view loads the newest history page and any live partial text.
+A newly attached view loads the newest history page and any live partial text
+or readable reasoning suffix. Display of reasoning is opt-in in the TUI.
 Ctrl+C also detaches an idle CLI `attach --follow` or an attach waiting for a
 submission, without cancelling the host's work.
 
@@ -94,6 +101,31 @@ The browser model picker can list usable models across providers. Clients check
 `capabilities.providers` and request `model.list` with `available: true`. A
 provider switch does not load different extensions or alter host filesystem
 permissions. SDK hosts still control routing through `Engine.Build`.
+
+`model.list` includes advertised `input` modalities and tri-state
+`supports_vision`: true for image input, false for known non-image input, and
+omitted when capabilities are unknown. Continuous hosts load cached and user
+model metadata before resolving their startup configuration. The selected
+provider's existing discovery adapter runs before opening the listener (up to
+20 seconds), using its already resolved credential. Selecting another provider
+through `conversation.configure` refreshes that connection before validating the
+model ID, based on the provider saved for that conversation. First-use builds
+(including recovered conversations) also discover that provider. Subsequent
+builds, same-provider model changes, and `model.list`
+do not probe the network. Provider selections reuse host-lifetime credentials,
+so discovery does not rerun stored API key commands or query every configured
+provider. Engine reloads retain these connections; restart the host to pick up
+changed credentials or endpoints.
+
+Unsupported discovery/authentication combinations (including subscription
+OpenAI/Anthropic/Google routes, Bedrock and local model managers) retain existing
+metadata. Discovery failure logs a generic warning and keeps the previous
+snapshot. A missing catalogue entry does not prevent builds for the selected
+startup model. Cancellation interrupts discovery. ID-only responses preserve
+known metadata and leave new models' input capabilities unknown. Explicit user model
+entries take precedence. OpenRouter's advertised input modalities and Copilot's
+nullable vision capability are supported. Discoveries remain in memory, never
+in the shared model cache; no vision support is guessed from model names.
 
 The attached TUI leaves automatic compaction and context recovery to the host.
 Local `/compact` is unavailable while attached, use the host protocol's
@@ -199,15 +231,18 @@ Execution and recovery:
   submission, which places the held inputs first, oldest first. An abort
   withdraws queued prompts (state `withdrawn`, history kept) and writes
   queued writes; it never starts the next chain.
-- Partial stream persistence: streamed text is committed as a `partial`
-  record so attached clients render live output. The flusher sleeps until
-  text arrives, waits `PartialFlushInterval` (default 100 ms) to batch
-  deltas, and after each commit waits at least that interval and at least
-  the record's size at 512 KiB/s. Each commit rewrites the whole record,
-  so this bounds write volume for long answers (the largest record waits
-  0.5 s) while answers under about 51 KiB keep the 100 ms cadence. The
-  final assistant commit removes the record, and an attempt that fails or
-  is interrupted retains its text as a final partial for inspection.
+- Partial stream persistence: streamed text and a bounded readable reasoning
+  suffix are held in RAM for attached clients, with live previews sampled
+  every 100 ms independently of storage. Checkpoints persist the accumulated
+  `partial` record once per second by default (`PartialPersistInterval`).
+  `ExecutionOptions.PartialFlushInterval` overrides the checkpoint interval,
+  not the preview cadence. The flusher sleeps until new output arrives and
+  also paces writes by record size at 512 KiB/s when a shorter interval is
+  configured. Each checkpoint rewrites at most 256 KiB of answer text plus
+  32 KiB of reasoning. Final responses commit immediately and remove the
+  checkpoint. Failed attempts retain their text for inspection. After a
+  process crash only the last checkpoint survives, so roughly the latest
+  second of previewed output can be lost (longer with delayed storage).
   Partial output is never model context.
 - Remote execution: `WorkerServer` runs tools in another process behind a
   token with an operation ledger; `RemoteTool` calls it with the stable
@@ -407,6 +442,7 @@ zot continuous abort <conversation-id|task-id> [--include-background] --store ./
 ```
 
 Commands work without provider credentials and require an explicit store path,
+or `--backend postgres --store-name <name>` (see [PostgreSQL backend](#postgresql-backend)),
 except `verify-backup`, which takes an archive path and rejects `--store`.
 Import may create the store if its parent exists. Restore and `migrate` require
 a new directory with an existing parent. Other store commands require an
@@ -571,18 +607,22 @@ Tools without it default to `ReplayNever`. Extension tools default to
 
 ### Observation
 
-Nothing reaches an observer before its commit. The engine events of a model
-attempt or tool call are held by the invocation: streamed text and tool
-progress are released after the `partial` or progress commit that records
-them, everything else after the commit that settles the phase. An invocation
+Engine event sinks and commit-only watches publish nothing before its commit.
+Attached views additionally receive disposable RAM previews, which can be lost
+on a host crash. These previews do not advance durable watch cursors or enter
+transcript history. The engine events of a model
+attempt or tool call are held by the invocation: streamed text, readable
+reasoning, and tool progress are released after the `partial` or progress
+commit that records them, everything else after the commit that settles the
+phase. An invocation
 that crashes, is fenced out, or is aborted before its commit publishes
 nothing, which matches what a client reads after a restart. With partials
-disabled (`PartialFlushInterval < 0`) streamed text arrives with the
-response commit.
+disabled (`PartialFlushInterval < 0`), RAM previews are disabled too, and
+streamed text and reasoning arrive with the response commit.
 
 A conversation view is the live state of a conversation as typed documents:
-`execution` (chain and live tasks), `queue`, `usage`, `agent` (the
-configuration), `provider` (provider, model, provider session), `entries`,
+`execution` (chain and live tasks), `queue`, `usage`, `metadata` (`{title}`),
+`agent` (the configuration), `provider` (provider, model, provider session), `entries`,
 `partial`, `progress`, and `approvals`. They are projections of the records
 the runtime writes in the same commits, so they cannot disagree with
 execution. `Runtime.WatchView` delivers, per commit, the operations it
@@ -647,9 +687,10 @@ continues.
 
 - Tools within one round execute sequentially, in call order, unless
   `ParallelTools` is set.
-- Streamed text is committed as a bounded `partial` record (at most
-  `MaxPartialBytes`, 256 KiB) at the flush interval; a crash loses at most
-  that window. Tool progress keeps the last 16 KiB per running call.
+- Partial records retain at most `MaxPartialBytes` (256 KiB) of answer text
+  and `MaxPartialReasoningBytes` (32 KiB) of readable reasoning tail, plus
+  metadata, at the flush interval. A crash loses at most that window. Tool
+  progress keeps the last 16 KiB per running call.
 - Queue-policy submissions made while a chain is active are answered by the
   next chain, in slot order (`Reorder` changes it); steer-policy submissions
   join the active chain at its next request boundary.
@@ -666,9 +707,28 @@ continues.
 - Reconciliation over the extension protocol depends on the extension
   keeping its own operation ledger; without a `Reconciler` every answer is
   unknown.
-- The attached TUI renders streamed text from partial records at the flush
-  cadence (slower for very long answers), not per provider token. Tool
-  progress is committed at most every 100 ms plus once before the result.
+- The attached TUI renders streamed text and optional live reasoning from
+  RAM previews at a 100 ms cadence, not per provider token. Persistence is
+  independent and defaults to one second. Older hosts ignore the preview
+  option and continue delivering their committed partials. Enable the
+  reasoning preview with `/settings` or `--show-reasoning` on the attached
+  client. Hosts commit a rolling readable reasoning suffix of at most 32 KiB
+  in `Partial.reasoning`, with
+  `reasoning_bytes` tracking its total byte position. Hosts with partial
+  streaming enabled also request readable summaries on Responses/Codex calls
+  and summarized thinking on native Anthropic calls with thinking enabled,
+  without changing effort. These additive fields
+  are separate from answer `text` and never contain signatures or encrypted
+  payloads. Old hosts omit them and old clients can ignore them. Joining or
+  reconnecting restores the live suffix without duplicating overlapping
+  chunks. Attempt identity resets the preview on retries. Completed partial
+  records are removed. The committed assistant message retains up to 8,192
+  Unicode characters of readable reasoning in `meta.readable_reasoning`, so
+  attached views keep a compact tail before the reply, including after
+  reconnecting. This display metadata is stripped from model inputs. Older
+  hosts may not retain it. Historical journal commits may also retain live
+  reasoning like other session content. Tool progress is committed
+  at most every 100 ms plus once before the result.
 
 ## Host and protocol
 
@@ -701,14 +761,27 @@ additionally stream `{"type":"commit","id","commit"}` frames until
 (`{"type":"view","watch_id","change"}` frames with operation-level changes
 of the conversation view), or `events` (the response carries a fresh
 `snapshot`, followed by `{"type":"agent_event","watch_id","event"}` frames;
-a lagging subscriber ends with `event_lag`). The first frame
-must be `hello` with a token when `Tokens` is set. Without a `Tokens` map,
-every connection is admin, which is only acceptable on a private local socket.
+a lagging subscriber ends with `event_lag`). In `commits` mode, the optional
+`live_partials: true` also enables `{"type":"partial","watch_id","partial"}`
+frames carrying the current bounded `Partial` from RAM. Their `preview_after`
+field identifies the preceding storage revision barrier, not a new commit.
+It must not advance the resume cursor. Ignore previews older than the view's
+current snapshot or cursor. Apply only the unseen text and reasoning suffix
+for the same run, turn, and attempt. An older persisted
+checkpoint must not rewind a newer preview. Commits and previews are ordered
+so an attempt's preview cannot follow its final response on that watch. A new
+watch samples RAM again, including when no further provider delta arrives.
+Slow consumers still lose their watch and must resnapshot. Default watches,
+view mode, event mode, snapshots, and `partial.get` remain committed-only.
+Older hosts ignore `live_partials` and newer clients fall back to checkpoints.
+The first frame must be `hello` with a token when `Tokens` is set. Without a
+`Tokens` map, every connection is admin, which is only acceptable on a private
+local socket.
 
 | Role | Methods |
 |---|---|
 | read | `hello`, `runtime.status`, `model.list`, `conversation.list`, `conversation.snapshot`, `conversation.watch`, `watch.cancel`, `conversation.search`, `submission.get`, `submission.wait`, `usage.get`, `recovery.preview`, `approval.get`, `approval.list`, `task.get`, `task.list`, `task.view`, `document.read`, `budget.get`, `memo.get`, `prompt.records`, `prompt.section`, `partial.get` |
-| submit | read plus `conversation.create`, `conversation.submit`, `conversation.configure`, `conversation.compact`, `conversation.reset`, `conversation.fork`, `document.write`, `memo.set` |
+| submit | read plus `conversation.create`, `conversation.submit`, `conversation.configure`, `conversation.rename`, `conversation.compact`, `conversation.reset`, `conversation.fork`, `document.write`, `memo.set` |
 | approve | submit plus `approval.decide` |
 | admin | approve plus `conversation.abort`, `recovery.unblock`, `task.abort`, `task.retry-cleanup`, `budget.set`, `runtime.reload`, `runtime.retain`, `outbox.ack`, `submission.withdraw`, `submission.reorder` |
 
@@ -718,6 +791,25 @@ omitted when creating a new root. It does not change existing roots. With
 `owner` (`{conversation_id, id}`) and `key` it creates an owned child of that
 conversation once per `(owner.id, key)` and returns the existing child on a
 retry; `config` overrides the inherited parent configuration.
+
+Conversations include a `title` string alongside their stable `id`. Titles are
+optional display metadata, stored in the same conversation record on every
+backend (file journal, SQLite, and PostgreSQL). Existing conversations without
+this field read as untitled. No schema migration is required. New roots, forks,
+and owned conversations start untitled. Forks do not inherit a parent's title.
+`conversation.rename` takes `{id, expected_revision, title}` and returns the
+updated conversation. `expected_revision` is the conversation's revision from
+a snapshot or list, not the global store revision. Stale revisions return
+`conflict`. Titles are trimmed, limited to 120 Unicode characters, and must not
+contain control characters. An explicit empty string clears the title, a
+missing or null title is rejected. An unchanged title does not create a commit.
+Renaming does not change workspace identity, provider session, configuration,
+policy revision, or transcript, and is allowed during execution. Lists and
+snapshots include the title, raw watches include the conversation update, and
+view watches include a `metadata` put containing `{title}`. Older view clients
+can ignore the new document. Titles are not injected into model prompts or
+legacy JSONL session exports.
+
 `conversation.submit` accepts `request_id`, `policy` (`queue` or `steer`),
 `when_busy` (`reject` or `steer`), and `kind` (`write` for an entry without
 a model request). Optional `images` is an array of `{mime_type, data}` image
@@ -798,8 +890,8 @@ zot continuous serve --store ~/.zot-store --web 127.0.0.1:7787
 `zot continuous attach` is the reference client: `--socket` or `--address`,
 `--token` or `--token-file`, `--workspace <id>` or `--conversation <id>`, a
 prompt and/or `--follow`, and `--json`. `zot --continuous <address>` attaches
-the interactive TUI with `--continuous-workspace`, `--continuous-token`, or
-`--continuous-token-file`; it rejects print, stream, JSON, RPC, and session
+the interactive TUI with `--continuous-workspace`, `--continuous-conversation`,
+`--continuous-token`, or `--continuous-token-file`; it rejects print, stream, JSON, RPC, and session
 flags. Go clients use `continuous.Dial`, `Client.Call`, `Client.Watch`, and
 `AttachedDriver`.
 
@@ -846,7 +938,9 @@ through the `TaskTx`. It is fenced on the task's current invocation
 requested, so no effect starts after a committed abort. The next applied
 `Next` clears `Effect`. A reservation alone never sets it: after a crash,
 `TaskContext.Interrupted` is true only when an effect may have started.
-`tc.Commit` writes task-scoped records without the effect marker.
+`tc.Commit` writes task-scoped records without the effect marker. It may
+create owned children while the phase runs, with the same invocation fencing.
+Child creation is refused with `ErrTaskAborting` once abort was requested.
 
 `Next.Commit` builds the final `Next` inside the transaction that applies it,
 against the fenced snapshot. `TaskTx.CreateChild` creates an owned task whose
@@ -950,6 +1044,27 @@ and `resume` reattaches to the same conversation. The agent's transcript and
 conversation, whose ID the dashboard shows. `/swarm remove` deletes only the
 local mirror. There is no inbox socket and no per-agent session file in this
 mode. The subprocess runner remains the default without `--continuous`.
+
+The swarm supervisor reconnects after a lost host transport and reconciles each
+pending submission, including completions missed while disconnected or while a
+watch fell behind. Reconnection reuses stable request IDs and committed entry
+IDs, so it does not re-execute accepted work or duplicate mirrored output. It
+honors cancellation and reports non-transport failures instead of retrying them
+indefinitely. This is transport recovery, not a guarantee for every laptop
+suspend or provider failure. Recovery uses the host's bounded task history and
+newest 1,000 transcript entries. If the original response or its completion
+metadata is unavailable, the update reports a recovery error rather than an
+empty success or another turn's response. Inspect the host transcript before
+explicitly retrying such a request.
+
+With auto-swarm enabled, `swarm_cancel` and `swarm_resume` expose explicit
+recovery to the main agent. Host abort semantics still apply: cancelling can
+withdraw submissions already queued on the host. Such outcomes are reported,
+not silently replayed. Automated follow-ups not yet sent to the host remain in
+the local durable queue and are dispatched on resume. A stopped supervisor does
+not mean the host stopped working, so inspect outcomes before explicitly
+retrying an interrupted request. See the README's auto-swarm section for the
+local queue and notification recovery contract.
 
 ## Minimal Go example
 
@@ -1312,6 +1427,364 @@ The CLI picks the backend of an existing store from its files; `--backend` is
 accepted only where a store may be created (`run`, `serve`, `import`) and
 must match an existing store.
 
+## PostgreSQL backend
+
+An optional backend keeps one logical store in an external PostgreSQL 15 to
+18 server. zot connects with the pure Go pgx driver, so the binary still needs
+no CGO or native client library. PostgreSQL is never embedded, detected, or
+defaulted: every command selects it explicitly.
+
+```sh
+zot continuous serve --backend postgres --store-name main \
+  --postgres-dsn-file /private/zot-postgres.dsn \
+  --state-dir ./continuous-host --tools read,glob
+
+zot continuous run "summarize the README" --backend postgres \
+  --store-name main --postgres-dsn-file /private/zot-postgres.dsn --tools read,glob
+
+zot continuous status --backend postgres --store-name main \
+  --postgres-dsn-file /private/zot-postgres.dsn
+
+zot continuous attach "summarize the README" \
+  --socket ./continuous-host/host.sock --workspace main
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--backend postgres` | Select the PostgreSQL backend |
+| `--store-name <name>` | Required logical store, `[A-Za-z0-9][A-Za-z0-9._-]*`, at most 128 characters, case-sensitive |
+| `--postgres-dsn-file <path>` | Connection string file |
+| `ZOT_CONTINUOUS_POSTGRES_DSN` | Connection string when no file is given. It never selects the backend by itself |
+| `--postgres-operation-timeout <d>` | Bound on each admitted database operation, 1s to 15m, default 15s |
+| `--state-dir <dir>` | Required for `serve`: local socket, web token, `state.lock`, and `store.json` |
+| `--postgres-trust-remote-durability` | Accept a server that reports `fsync=off`, see below |
+
+`--store` stays a local directory and cannot be combined with PostgreSQL.
+The store name identifies database authority, `--workspace` a root
+conversation inside it. Only strict durability exists, so `--durability
+process` is refused.
+
+### Commands
+
+`run` with a prompt, `serve`, and `import` create the named store when it
+is absent. `run --resume` and every inspection and administration command
+(`status`, `conversations`, `check-state`, `recover --dry-run`, `abort`,
+`usage`, `tasks`, `inspect`, `approvals`, `decide`, `budget`, `search`,
+`prompts`, `withdraw`, `reorder`, `outbox`, `retain`, `migrate-runs`,
+`export`) require an existing store and never create one. `backup`,
+`restore`, `verify`, `format`, and `migrate` are journal-only and are refused
+before credentials are read. `verify-backup` takes no PostgreSQL flags.
+`attach` and `zot --continuous` are unchanged: they talk to the host, never
+to the database.
+
+Direct commands take writer ownership and append a `writer.acquire` commit,
+exactly like the local backends. While `serve` owns a store they report
+`continuous store already has a writer`. Use the host protocol instead.
+`check-state` checks runtime invariants. It is not database backup
+verification or tamper detection.
+
+### Credentials and transport
+
+The DSN file must be a regular, non-symlink UTF-8 file of at most 64 KiB with
+one URI or keyword connection string. One trailing newline is removed. On
+Unix it must be owned by the current user with no group or other permission
+bits (`chmod 600`). On Windows it must be owned by the current user with an
+access list granting only that user and SYSTEM. An explicit file that fails
+any check is an error, never a reason to fall back to the environment. The
+environment variable gets the same content checks, but may be visible to
+other processes of the same user. Connection strings never appear in logs,
+records, manifests, or protocol responses.
+
+Accepted keys: `host`, `port`, `database`/`dbname`, `user`, `password`,
+`passfile`, `service`, `servicefile`, `connect_timeout`, `sslmode`,
+`sslrootcert`, `sslcert`, `sslkey`, `sslpassword`, `sslsni`,
+`sslnegotiation`, `target_session_attrs`, `channel_binding`, `require_auth`.
+Standard `PG*` variables, passfiles, and service files remain trusted
+operator input. zot validates the resulting effective configuration. Server
+session parameters are fixed (`application_name=zot-continuous`,
+`search_path=pg_catalog`, `synchronous_commit=on`), so `PGOPTIONS` is not
+forwarded.
+
+Exactly one endpoint is accepted:
+
+- TCP with `sslmode=verify-full`: certificate and hostname verification,
+  TLS 1.2 or newer.
+- Plaintext only to a numeric loopback address (`127.0.0.1`, `::1`).
+  `localhost` is a hostname and is refused.
+- A Unix-domain socket directory on Unix.
+
+Multiple hosts, `prefer`/`allow` fallbacks (including the libpq default),
+`require`, and `verify-ca` are refused. Read replicas and transaction or
+statement pooling proxies are unsupported because the writer lock is a
+session advisory lock. A direct connection or a session-affine proxy is
+required.
+
+### Server and permissions
+
+zot refuses a server that is in recovery, read-only, outside versions 15 to
+18, or running with `fsync=off`. Every transaction uses
+`synchronous_commit=on`. This trusts the server's commit barrier. It does not
+audit disks, caches, or cloud guarantees. With asynchronous replication a
+failover can lose acknowledged commits, and synchronous replication only helps
+when the operator configures it.
+
+Some managed services report `fsync=off` because their durability does not
+come from local disk flushes. Neon, for example, acknowledges a commit once
+its write-ahead log is replicated to a separate storage service. Pass
+`--postgres-trust-remote-durability` to accept such a server. It skips only
+the `fsync` check, prints a warning on every open, and leaves all other
+checks in place. zot cannot tell such a service apart from a self-hosted
+server with `fsync` switched off, where a crash can lose acknowledged
+commits, so the flag means trusting your provider's durability guarantee.
+You can supply a Neon connection string containing an `ep-...-pooler` hostname.
+zot automatically connects to its direct counterpart (the hostname without
+`-pooler`) because the writer lock requires a persistent session. TLS verifies
+the direct hostname, credentials and other connection settings are preserved,
+and the DSN file is not changed. This routing also applies to hosts supplied
+through environment variables or service files. The direct endpoint must be
+reachable under your network policy. Transaction pooling itself remains
+unsupported, and other proxy hostnames are not rewritten. Losing session
+affinity can produce `heartbeat: writer lock lost: continuous writer fenced`,
+which stops the host to prevent unsafe writes. A suspended Neon compute drops
+the connection, which stops the store like any other lost session.
+
+zot never creates databases, roles, grants, or extensions. It uses the fixed
+schema `zot_continuous` (layout version 1). Creating it requires `CREATE` on
+the database. A restricted runtime role on a provisioned schema needs
+`USAGE` on the schema, `SELECT` on all four tables, `INSERT` on `commits` and
+`records`, `UPDATE` on `stores`, and for store creation `INSERT` on `stores`
+plus `USAGE` on its identity sequence. Store names separate logical stores.
+They are not a security boundary against a role that can edit the tables. Use
+separate databases or roles for untrusted tenants.
+
+Any other layout version, or a schema whose tables, columns, indexes, or
+constraints do not match, is refused. There is no automatic migration.
+
+### Ownership and failure behavior
+
+Each open store holds a session advisory lock on a dedicated writer
+connection and reads through a second connection. A second writer gets
+`ErrLocked` immediately. zot never waits for, steals, or terminates another
+session. Every open commits a higher writer epoch, and every commit checks the
+persisted revision and epoch.
+
+The store never reconnects or retries a mutation. A lost connection, an
+operation timeout, a heartbeat failure (every 5 seconds the writer verifies
+its lock and the persisted counters), or a commit failure terminates the
+store, cancels host execution before tasks are joined, and is reported as the
+cause instead of a clean shutdown. A COMMIT whose reply was lost may still
+have been durable, so it is reported as `continuous commit outcome unknown`,
+never retried, and resolved by reopening explicitly. Request IDs deduplicate
+admission after recovery. They do not make external tool effects
+exactly-once.
+
+Client cancellation bounds only waiting for a database connection (at most
+15 seconds). Work already sent to the database runs to completion or to the
+operation timeout, so a disconnecting client never destroys the writer
+session. A busy writer can delay a heartbeat, so there is no fixed failover
+detection deadline.
+
+Writer fencing protects database writes, not processes. After a network
+partition, stop or fence the old host and its tool processes before starting
+a replacement. There is no automatic takeover.
+
+### Local state directory
+
+`serve` keeps local artifacts in `--state-dir`: `state.lock` (an exclusive
+lock held while serving, so two hosts cannot share one socket), `store.json`
+(the store UUID, written once and never overwritten), `host.sock` (a private
+named pipe on Windows), and `web-token`. Startup refuses a directory bound to
+a different store or holding a journal or SQLite store, and nothing is
+published before the store is open and its identity matches. Use a local
+filesystem. These checks are operational guardrails, not a sandbox against a
+hostile process of the same user.
+
+### Backup, restore, and clones
+
+Use PostgreSQL or managed-service backup tooling. A complete backup preserves
+the schema, store rows and UUIDs, counters, identity sequence, commits, and
+every record version. Workspaces, credentials, extensions, tool outputs, and
+local host state are separate. Restore into an isolated database and run
+`check-state` before executing. A backup can capture an external effect
+between its intent and result commits. Normal recovery keeps that
+uncertainty rather than repeating it.
+
+Advisory locks do not cross clusters. A restored or cloned database is an
+independent authority even with the same UUID and epochs: never run the
+original and a clone against one workspace. After a partition or restore,
+fence the old host, pick the intended primary, open explicitly (a new epoch is
+committed), review `recover --dry-run`, and resolve uncertain effects through
+approvals and recovery. Session import and export are projections, not a
+lossless migration between backends.
+
+### Performance
+
+Remote database latency matters: a steady-state commit with warmed statements
+uses three sequential protocol flushes (begin, batched durability setting,
+row lock and writes, commit). Locked counters are checked before COMMIT is
+sent. A mismatch rolls back the entire batch. At 50 ms network round-trip
+latency, this is roughly 150 ms before database processing and durable commit
+costs. Initial statement preparation can add round trips. Reads share one
+reader connection and writes share one writer connection, so concurrent
+operations queue. Run the host close to the database region. Raising the
+operation timeout does not reduce latency. The local benchmarks below do not
+predict remote Neon performance.
+
+Conversation snapshots fetch their newest transcript entries in one page,
+not one database request per entry. PostgreSQL uses bounded per-store caches:
+
+- Point reads: up to 1024 entries and 4 MiB of key/value bytes. Successful
+  writes and page reads populate it, including verified negative lookups.
+- Pages: up to 1024 combined request/record items and 4 MiB of key/value
+  bytes. Empty pages count as one item. Prefix, cursor, limit, and revision
+  are all part of a cache hit.
+- Recent commits: up to 128 commits and 4 MiB of actor/key/value bytes, so
+  live watchers do not fetch just-acknowledged writes back from the database.
+  Older cursors fall back to checked database history.
+
+These payload budgets have additional bounded metadata overhead. Values are
+copied on return, and cancellation and store failure still apply to cache
+hits. Full read caches are cleared, the recent-commit cache evicts its oldest
+commits, and oversized results bypass caching. Reopening starts cold. After
+an acknowledged commit, unchanged point reads and pages advance to the new
+revision. Any changed key invalidates matching pages, including cached empty
+pages. Old snapshots still read their original immutable versions. Thus an
+unrelated commit does not force the executor to refetch every unchanged
+record and index page. Cache misses still need the database. The caches rely
+on exclusive writer ownership and immutable history: editing record versions
+or commits outside zot is unsupported.
+
+To measure a complete prompt without calling a provider, use the dedicated
+local PostgreSQL test fixture and run:
+
+```sh
+go test ./packages/continuous/storage/postgres -run '^$' \
+  -bench '^BenchmarkPromptRoundTrip$' -benchtime=5x
+```
+
+The synthetic-provider benchmark reports commits and reader/writer protocol
+flushes per prompt, as well as loopback time. It uses
+`ZOT_TEST_POSTGRES_DSN`, never the production DSN, and does not measure model
+latency, a web client, or the Cloudflare tunnel.
+
+Records are immutable versions, never physically pruned (retention writes
+tombstones). Point reads use a digest index and are cheap. Prefix pages use a
+512-byte prefix index for selective prefixes, but a broad prefix over a long
+history makes the server select and sort the latest version of every matching
+key on each page. Client memory is bounded by the requested page, not by
+store size, but one `Scan` page of large commits can still use substantial
+memory. Raise `--postgres-operation-timeout` for known heavy workloads.
+Exceeding it still terminates the store.
+
+The following historical measurements predate the point-read cache. They
+were measured with `go test -bench . ./packages/continuous/storage/postgres/` on
+an Apple M1 Pro against PostgreSQL 15.8 and 18.6 in local Docker containers
+on tmpfs (loopback, no disk flush cost, so commit latency here is a lower
+bound):
+
+| Operation | PostgreSQL 15.8 | PostgreSQL 18.6 |
+| --- | --- | --- |
+| Commit, 1 operation | 2.0 ms | 2.5 ms |
+| Commit, 50 operations | 4.3 ms | 5.4 ms |
+| Get of a key with 5,000 versions | 0.5 ms | 0.6 ms |
+| Full traversal, pages of 50, 50,000 versions of 1,000 keys | 511 ms | 487 ms |
+| Full traversal of a 20-key prefix in the same store | 0.6 ms | 0.6 ms |
+| Open over 10 commits / 5,000 commits | 38 / 35 ms | 47 / 59 ms |
+
+Open allocates the same (about 220 KB) regardless of history length. The
+broad traversal plan on 18.6 is a bitmap scan of `records_prefix` returning
+all 50,000 versions followed by an in-memory quicksort of about 3.7 MB, for
+every page. A point read on a hot key is an index scan of `records_get`
+taking well under 1 ms on the server. These numbers are not production
+throughput claims.
+
+### Go API
+
+`postgres.Open(ctx, dsn, postgres.Options{StoreName, Create, ...})` returns a
+`*postgres.Store`. Its snapshots implement `storage.ContextSnapshot`. Use
+`storage.Get` and `storage.Page`, which report database errors. The legacy
+`Snapshot.Get` cannot return an error, so a failure there terminates the
+store and reads as absent. `storage.StoreLifecycle` (`Done`, `Err`) reports
+terminal failure. `postgres.ErrStoreNotFound` reports an absent store for
+existing-only opens. A creation-capable Open that fails may still have
+created the schema, the store row, or an acquisition commit.
+
+### Testing
+
+`go test ./...` needs no server. Set `ZOT_TEST_POSTGRES_DSN` to a dedicated,
+disposable database to run the integration tests. They create uniquely named
+stores and never drop databases or schemas. `TestFsyncCheck` additionally needs
+`ZOT_TEST_POSTGRES_NOFSYNC_DSN` pointing to a separate disposable server started
+with `fsync=off`, to check both default refusal and explicit durability trust.
+`ZOT_TEST_POSTGRES_REQUIRED=1` turns either missing database fixture into a
+failure, as CI does for PostgreSQL 15 and 18. CI provides the `fsync=off` server
+separately, leaving the main fixture's durability settings unchanged.
+With the fixture set, the execution and nested crash matrices also run on
+PostgreSQL. `TestTLSTransport` additionally needs a TLS-enabled server whose
+certificate names `pg.zot.test`: `ZOT_TEST_POSTGRES_TLS_ADDR` (its
+`host:port`), `ZOT_TEST_POSTGRES_TLS_CA`, and `ZOT_TEST_POSTGRES_TLS_OTHER_CA`
+(an unrelated CA for the negative case).
+
+## Nested tool calls
+
+Calls through `ToolRuntime.Call` or `Run`, and extension `call_tool` requests,
+pass the conversation's current allowlist, extension `beforeTool` hooks and
+host guard, even while the parent's already-authorized execution has its
+normal guard hooks disabled. Extension callbacks use the parent's conversation
+agent, not the most recently built agent. A continuous `call_tool` without a
+live, resolvable parent is refused, including calls from slash commands.
+Behavior outside continuous mode is unchanged.
+
+Each nested call is an owned `zot.tool` task with its own intent, committed
+result, replay policy, approval and `ToolCallIdentity`. Its call ID is
+`<parentCallID>/n/<key>`. Runtime and extension calls share an ordinal sequence
+within each parent invocation. Ordinals are stable only when calls occur in
+the same order. A replay-safe parent issuing concurrent or reordered calls
+must use explicit keys, through `core.WithNestedToolKey(ctx, "step-1")` or
+extension `call_tool.key`. Keys must be nonempty, at most 128 bytes, and contain
+neither `/` nor NUL. Reusing a key with a different tool or normalized JSON
+arguments returns a blocked result and executes nothing.
+
+A completed child returns its committed result on parent replay, without
+re-execution. The same bounded result is committed and returned to callers,
+with a 256 KiB serialized limit. Oversized text is truncated, images may be
+removed, and oversized auxiliary data yields an error result. Nested results
+carry data only: control signals (`handoff`, terminate, tool activation) apply
+only to model-issued calls. A nested `handoff` returns its result text to the
+caller and does not reset the context or admit a continuation. Children do not
+write model-visible transcript entries or search records. Parent result
+metadata comes from committed child outcomes. Live task views preserve owner
+edges, committed child progress appears in the parent's tool panel, and child
+usage is attributed to its own task and tool.
+
+| Parent recovery | Nested children |
+|---|---|
+| Re-executes after fresh authorization | Terminal children are reused. Interrupted children follow their own stored policy: `never` reports interruption, `safe` reruns, `idempotent` reruns with the child's key, and `reconcile` asks the receiver with that key. |
+| Is not re-executed | Live children are aborted bottom-up before the parent result is published. Started child effects receive their own recovery notices. |
+
+Recovery previews include a hierarchical `nested` list. A stored replay policy
+is never widened. Aborting a parent aborts live descendants first and does not
+rewrite a child's committed result. Children omitted by a replay are settled
+before the parent's result is published. Executable callbacks are not stored,
+so normal nested execution resumes only when a live parent supplies the
+operation again. Distinct operation keys do not guarantee exactly-once effects
+without receiver-enforced deduplication.
+
+Approvals are durable and block the parent without changing its phase. Status
+identifies the child and its parent tool. A parent that can replay finds the
+same approval after restart. When every ancestor of the waiting call replays
+with `safe` or `idempotent`, `Service.Step` releases the parents and returns
+`ErrAwaitingApproval`, as for a top-level call. The decision resumes the run
+and the parent's replay reattaches to the same child. A parent with policy
+`never` or `reconcile` cannot be released without losing its effect, so `Step`
+keeps waiting for the decision or the caller's cancellation. Extension approval and dependency waits have no
+implicit 60-second deadline. The deadline applies to execution only, while
+caller cancellation and disconnect still propagate. Waiting parents remain
+joined and fenced but release scheduler capacity needed by owned work.
+Recursion remains limited to four calls including the original, cycles are
+refused, and nested calls cannot be background work. Ordinary modes and older
+extensions retain their existing behavior.
+
 ## Remaining work and release gates
 
 Memory storage retains both records and commit history and is for tests and
@@ -1339,7 +1812,8 @@ Not implemented from the specification:
   process, a JSONL operation ledger, no scheduling across workers.
 - Permission lists select tools by name; argument-level policies belong to
   the host guard or an `Approver`.
-- Tools run sequentially. Recovery cannot guarantee exactly-once external
+- Tools run sequentially by default. `AgentConfig.ParallelTools` can run a
+  tool round concurrently. Recovery cannot guarantee exactly-once external
   effects without receiver-enforced operation keys or successful
   reconciliation.
 - Native non-macOS lifecycle runs remain release gates. Linux and Windows

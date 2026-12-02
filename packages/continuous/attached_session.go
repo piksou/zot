@@ -49,7 +49,7 @@ func NewAttachedSession(ctx context.Context, driver *AttachedDriver, agent *core
 	var err error
 	s.snapshot, err = driver.Load(ctx, agent)
 	if err == nil {
-		s.watch, err = driver.Client.Watch(ctx, driver.ConversationID, s.snapshot.Revision)
+		s.watch, err = driver.Client.watch(ctx, driver.ConversationID, s.snapshot.Revision, true)
 	}
 	if err != nil {
 		cancel()
@@ -89,16 +89,14 @@ func (s *AttachedSession) Observe(ctx context.Context, sink func(core.AgentEvent
 	}()
 	entries := append([]Entry(nil), s.snapshot.Entries...)
 	last := s.snapshot.Revision
-	streamed := ""
+	var streamed partialStream
 	progress := map[string]string{}
 	restore := func(snap ConversationSnapshot) {
 		reset()
-		streamed = ""
+		streamed.reset()
 		progress = map[string]string{}
-		if p := snap.Partial; p != nil && !p.Final && p.Text != "" {
-			streamed = p.Text
-			sink(core.EvAssistantStart{})
-			sink(core.EvTextDelta{Delta: p.Text})
+		if p := snap.Partial; p != nil {
+			streamed.apply(*p, sink)
 		}
 	}
 	restore(s.snapshot)
@@ -121,7 +119,7 @@ func (s *AttachedSession) Observe(ctx context.Context, sink func(core.AgentEvent
 				}
 				entries, last = append([]Entry(nil), snap.Entries...), snap.Revision
 				restore(snap)
-				s.watch, err = s.driver.Client.Watch(s.ctx, s.driver.ConversationID, last)
+				s.watch, err = s.driver.Client.watch(s.ctx, s.driver.ConversationID, last, true)
 				if err != nil {
 					s.mu.Unlock()
 					return fmt.Errorf("resume attached conversation watch: %w", err)
@@ -155,6 +153,12 @@ func (s *AttachedSession) Observe(ctx context.Context, sink func(core.AgentEvent
 				s.mu.Unlock()
 				continue
 			}
+			if cm.Revision == 0 {
+				if p, ok := PartialFromCommit(cm, s.driver.ConversationID); ok && p.PreviewAfter >= last {
+					streamed.apply(p, sink)
+				}
+				continue
+			}
 			if cm.Revision <= last {
 				continue
 			}
@@ -168,37 +172,28 @@ func (s *AttachedSession) Observe(ctx context.Context, sink func(core.AgentEvent
 						sink(core.EvUserMessage{Message: userEntryMessage(e)})
 					}
 					if e.Type == entryAssistant {
-						streamed = ""
+						streamed.reset()
 					}
 					if e.Type == entryReset {
-						streamed = ""
+						streamed.reset()
 						reset()
 					}
 				}
 				ProjectEntryEvents(fresh, sink)
 			}
 			if p, ok := PartialFromCommit(cm, s.driver.ConversationID); ok && !p.Final && p.RunID != "" {
-				if !strings.HasPrefix(p.Text, streamed) {
-					streamed = ""
-				}
-				if delta := strings.TrimPrefix(p.Text, streamed); delta != "" {
-					if streamed == "" {
-						sink(core.EvAssistantStart{})
-					}
-					sink(core.EvTextDelta{Delta: delta})
-				}
-				streamed = p.Text
+				streamed.apply(p, sink)
 			}
 			for _, p := range ToolProgressFromCommit(cm, s.driver.ConversationID) {
 				prev := progress[p.CallID]
 				progress[p.CallID] = p.Text
 				if delta := strings.TrimPrefix(p.Text, prev); delta != "" {
-					sink(core.EvToolProgress{ID: p.CallID, Text: delta})
+					sink(projectToolProgress(p, delta))
 				}
 			}
 			run, settled := RunFromCommit(cm, s.driver.ConversationID)
 			if settled && run.Phase == "done" {
-				streamed = ""
+				streamed.reset()
 				progress = map[string]string{}
 				if run.Outcome == "failed" || run.Outcome == "aborted" {
 					reset()

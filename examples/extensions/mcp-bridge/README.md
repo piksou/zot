@@ -1,5 +1,7 @@
 # mcp-bridge
 
+MCP tool support is now built into zot. This example remains available for its cache, idle reaper, and server management commands. An installed extension named `mcp` takes precedence over built-in support. See [the built-in MCP reference](../../../docs/mcp.md) for configuration and migration differences.
+
 Connect zot to [MCP (Model Context Protocol)](https://modelcontextprotocol.io) servers.
 
 This extension reads MCP server configurations from standard locations (same format as Claude Desktop, Cursor, Cline, etc.) and bridges their tools into zot so the LLM can call them directly.
@@ -238,6 +240,21 @@ Standard MCP config — same as Claude Desktop, with zot-specific extensions:
       "headers": {
         "X-Api-Key": "${SERPLY_API_KEY}"
       }
+    },
+
+    // Cohesivity backend services (streamable-http, keyless)
+    "cohesivity": {
+      "transport": "streamable-http",
+      "url": "https://cohesivity.ai/mcp",
+      "headers": {
+        "User-Agent": "zot-mcp-bridge"
+      }
+    },
+
+    // deed.page static site publishing (streamable-http, keyless)
+    "deedpage": {
+      "transport": "streamable-http",
+      "url": "https://deed.page/mcp"
     }
   }
 }
@@ -316,6 +333,55 @@ general search:
 
 They reach the model as `mcp__serply__google_scholar_search` and so on, per
 [Tool Naming](#tool-naming).
+
+### Cohesivity template
+
+`/mcp setup add cohesivity` registers the keyless
+[Cohesivity](https://cohesivity.ai/docs?ref=gh-zot) MCP server, which sets up
+a backend for the app being built: Postgres, Redis, object storage, hosting,
+login, and an email inbox. It needs no account or API key; a new project
+expires after 72 hours unless it is claimed. The template writes no credential,
+only a `User-Agent` header that identifies the bridge.
+
+`create_tenant`, `provision_resource`, and `claim_tenant` change state and
+require `confirmed: true`. Run zot with `--no-yolo` to approve each call.
+`tenant_status`, `get_cohesivity_documentation`, and `give_feedback` cover the
+rest.
+
+The model reaches these tools through `mcp__search_tools`. To have it pick
+Cohesivity when a task needs a backend, install the canonical skill into one of
+the [skill directories](../../../docs/skills.md):
+
+```bash
+mkdir -p ~/.agents/skills/cohesivity
+curl -fsSL https://cohesivity.ai/skill.md -o ~/.agents/skills/cohesivity/SKILL.md
+```
+
+### deed.page template
+
+`/mcp setup add deedpage` registers the keyless
+[deed.page](https://deed.page/docs) MCP server, which publishes HTML or a small
+static site the agent built to a permanent public URL at
+`https://<slug>.deed.page/`. Publishing needs no account or API key, and the
+template writes no credential or header. Free sites are public, so do not
+publish secrets.
+
+The first `publish_site` call returns an owner token once. Save it in private,
+durable storage, such as `~/.config/deed-page/token` (directory mode `0700`,
+file mode `0600` on Unix), and load it for later sessions. The bridge does not
+save this token automatically. Never put it in published files, a repository,
+or logs. Without a recovery email, losing the token permanently removes your
+ability to manage those sites, even though they remain online.
+
+The model passes the token as the `token` argument to `update_site`,
+`list_sites`, `delete_site`, `list_versions`, and `restore_version`.
+`get_site` needs no token. Run zot with
+`--no-yolo` to approve each publish, update, or delete.
+
+The model reaches these tools through `mcp__search_tools`. For agents that
+should publish with plain `curl` instead, the
+[deed.page agent skill](https://github.com/f-o-x11/deed-page-skill) can be
+installed into one of the [skill directories](../../../docs/skills.md).
 
 ## How It Works
 

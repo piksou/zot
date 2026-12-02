@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -69,6 +70,11 @@ func DiscoverAnthropic(ctx context.Context, apiKey, baseURL string) ([]Model, er
 
 // DiscoverOpenAI lists model ids visible to key on api.openai.com.
 func DiscoverOpenAI(ctx context.Context, apiKey, baseURL string) ([]Model, error) {
+	return discoverOpenAIModels(ctx, "openai", apiKey, baseURL)
+}
+
+// Compatible catalogs need not use OpenAI's model families (e.g. Kimi).
+func discoverOpenAIModels(ctx context.Context, providerID, apiKey, baseURL string) ([]Model, error) {
 	if baseURL == "" {
 		baseURL = openaiDefaultBaseURL
 	}
@@ -100,11 +106,11 @@ func DiscoverOpenAI(ctx context.Context, apiKey, baseURL string) ([]Model, error
 	for _, d := range page.Data {
 		// Keep only chat-capable families. OpenAI's /v1/models returns
 		// everything including embeddings, TTS, DALL-E, etc.
-		if !looksLikeChatModel(d.ID) {
+		if d.ID == "" || (providerID == "openai" && !looksLikeChatModel(d.ID)) || strings.Contains(strings.ToLower(d.ID), "embed") {
 			continue
 		}
 		out = append(out, Model{
-			Provider:    "openai",
+			Provider:    providerID,
 			ID:          d.ID,
 			DisplayName: d.ID,
 			Source:      "live",
@@ -117,6 +123,22 @@ func DiscoverOpenAI(ctx context.Context, apiKey, baseURL string) ([]Model, error
 // generativelanguage.googleapis.com. The API paginates with
 // nextPageToken; we follow it until exhausted.
 func DiscoverGoogle(ctx context.Context, apiKey, baseURL string) ([]Model, error) {
+	return DiscoverGoogleNamed(ctx, "google", apiKey, baseURL)
+}
+
+// DiscoverGoogleNamed lists Gemini-compatible models under the supplied provider ID.
+// Custom providers retain their endpoint and use generation methods rather than
+// Google's model naming conventions to identify chat models.
+func DiscoverGoogleNamed(ctx context.Context, providerID, apiKey, baseURL string) ([]Model, error) {
+	custom := providerID != "google"
+	if custom {
+		if strings.TrimSpace(providerID) == "" {
+			return nil, fmt.Errorf("custom provider discovery requires a provider id")
+		}
+		if _, err := customModelsURL(baseURL); err != nil {
+			return nil, err
+		}
+	}
 	if baseURL == "" {
 		baseURL = geminiDefaultBaseURL
 	}
@@ -124,23 +146,31 @@ func DiscoverGoogle(ctx context.Context, apiKey, baseURL string) ([]Model, error
 	var out []Model
 	pageToken := ""
 	for {
-		url := strings.TrimRight(baseURL, "/") + "/v1beta/models?pageSize=200"
+		endpoint := geminiModelsURL(baseURL) + "?pageSize=200"
 		if pageToken != "" {
-			url += "&pageToken=" + pageToken
+			endpoint += "&pageToken=" + url.QueryEscape(pageToken)
 		}
-		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+		req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("x-goog-api-key", apiKey)
+		if apiKey != "" {
+			req.Header.Set("x-goog-api-key", apiKey)
+		}
 		resp, err := client.Do(req)
 		if err != nil {
-			return nil, err
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("%s discovery request failed", providerID)
 		}
-		body, _ := io.ReadAll(resp.Body)
+		body, readErr := io.ReadAll(http.MaxBytesReader(nil, resp.Body, 8<<20))
 		resp.Body.Close()
 		if resp.StatusCode != 200 {
-			return nil, fmt.Errorf("google discover http %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			return nil, fmt.Errorf("%s discovery HTTP %d", providerID, resp.StatusCode)
+		}
+		if readErr != nil {
+			return nil, fmt.Errorf("%s discovery returned invalid model data", providerID)
 		}
 		var page struct {
 			Models []struct {
@@ -153,26 +183,39 @@ func DiscoverGoogle(ctx context.Context, apiKey, baseURL string) ([]Model, error
 			NextPageToken string `json:"nextPageToken"`
 		}
 		if err := json.Unmarshal(body, &page); err != nil {
-			return nil, fmt.Errorf("google discover parse: %w", err)
+			return nil, fmt.Errorf("%s discovery returned invalid model data", providerID)
+		}
+		if page.Models == nil {
+			return nil, fmt.Errorf("%s discovery response is missing models", providerID)
 		}
 		for _, m := range page.Models {
 			// Strip the "models/" prefix Gemini uses on resource names.
 			id := strings.TrimPrefix(m.Name, "models/")
-			if !looksLikeGeminiChatModel(id, m.SupportedGenerationMethods) {
+			if custom {
+				if id == "" || !supportsGeminiGeneration(m.SupportedGenerationMethods) {
+					continue
+				}
+			} else if !looksLikeGeminiChatModel(id, m.SupportedGenerationMethods) {
 				continue
 			}
 			display := m.DisplayName
 			if display == "" {
 				display = id
 			}
-			out = append(out, Model{
-				Provider:      "google",
+			model := Model{
+				Provider:      providerID,
 				ID:            id,
 				DisplayName:   display,
 				ContextWindow: m.InputTokenLimit,
 				MaxOutput:     m.OutputTokenLimit,
 				Source:        "live",
-			})
+			}
+			if custom {
+				model.API = "google"
+				model.BaseURL = strings.TrimRight(baseURL, "/")
+				model.Reasoning = strings.Contains(id, "gemini-2.5") || strings.Contains(id, "gemini-3")
+			}
+			out = append(out, model)
 		}
 		if page.NextPageToken == "" {
 			break
@@ -180,6 +223,15 @@ func DiscoverGoogle(ctx context.Context, apiKey, baseURL string) ([]Model, error
 		pageToken = page.NextPageToken
 	}
 	return out, nil
+}
+
+func supportsGeminiGeneration(methods []string) bool {
+	for _, method := range methods {
+		if method == "generateContent" || method == "streamGenerateContent" {
+			return true
+		}
+	}
+	return false
 }
 
 // looksLikeGeminiChatModel filters Gemini's /v1beta/models output
@@ -192,17 +244,8 @@ func looksLikeGeminiChatModel(id string, methods []string) bool {
 	if strings.Contains(id, "embedding") || strings.Contains(id, "aqa") {
 		return false
 	}
-	if len(methods) > 0 {
-		ok := false
-		for _, m := range methods {
-			if m == "generateContent" || m == "streamGenerateContent" {
-				ok = true
-				break
-			}
-		}
-		if !ok {
-			return false
-		}
+	if len(methods) > 0 && !supportsGeminiGeneration(methods) {
+		return false
 	}
 	return true
 }
@@ -232,6 +275,12 @@ const (
 	gondolaDefaultBaseURL    = "https://api.gondola-ai.com/v1"
 	yoloAutoDefaultBaseURL   = "https://yolo-auto.com/v1"
 
+	cheaperInferenceDefaultBaseURL = "https://api.cheaperinference.com/v1"
+	opperDefaultBaseURL            = "https://api.opper.ai/v3/compat"
+	runcrateDefaultBaseURL         = "https://api.runcrate.ai/v1"
+	cloudgpuDefaultBaseURL         = "https://cloudgpu.app/v1"
+	uberllmDefaultBaseURL          = "https://api.uberllm.dev/v1"
+
 	// Yolo-Auto's documented conservative client limits. The provider is
 	// flat-rate with plan-bounded windows, so the window is a safe floor
 	// rather than a ceiling; /v1/models reports the per-key window and
@@ -254,6 +303,9 @@ func DiscoverOpenRouter(ctx context.Context, baseURL string) ([]Model, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return nil, err
+	}
+	if isOpenRouterURL(req.URL) {
+		setOpenRouterAttribution(req)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -280,6 +332,9 @@ func DiscoverOpenRouter(ctx context.Context, baseURL string) ([]Model, error) {
 				MaxCompletionTokens *int `json:"max_completion_tokens"`
 			} `json:"top_provider"`
 			SupportedParameters []string `json:"supported_parameters"`
+			Architecture        struct {
+				InputModalities []string `json:"input_modalities"`
+			} `json:"architecture"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &page); err != nil {
@@ -305,6 +360,7 @@ func DiscoverOpenRouter(ctx context.Context, baseURL string) ([]Model, error) {
 		out = append(out, Model{
 			Provider:        "openrouter",
 			ID:              d.ID,
+			Input:           d.Architecture.InputModalities,
 			DisplayName:     display,
 			ContextWindow:   ctxWin,
 			MaxOutput:       maxOut,
@@ -339,6 +395,9 @@ func DiscoverOpenRouterPresets(ctx context.Context, apiKey, baseURL string) ([]M
 		}
 		if apiKey != "" {
 			req.Header.Set("authorization", "Bearer "+apiKey)
+		}
+		if isOpenRouterURL(req.URL) {
+			setOpenRouterAttribution(req)
 		}
 		resp, err := client.Do(req)
 		if err != nil {

@@ -25,6 +25,7 @@ type Approval struct {
 	RunID          string `json:"run_id"`
 	CallID         string `json:"call_id"`
 	Tool           string `json:"tool"`
+	ParentTool     string `json:"parent_tool,omitempty"`
 	// Args are the effective arguments the decision applies to. ArgsHash is
 	// their SHA-256 so a decision for different arguments is detected.
 	Args     json.RawMessage `json:"args"`
@@ -118,7 +119,7 @@ func (r *Runtime) PendingApprovals(ctx context.Context, conversationID string) (
 }
 
 func pendingApprovals(snap storage.Snapshot, conversationID string) ([]Approval, error) {
-	rows, err := snap.Page(approvalConversationKey(conversationID, ""), "", 1000)
+	rows, err := storage.Page(context.Background(), snap, approvalConversationKey(conversationID, ""), "", 1000)
 	if err != nil {
 		return nil, err
 	}
@@ -197,7 +198,7 @@ func (r *Runtime) Decide(ctx context.Context, id, actor string, allow bool, scop
 // allowed as audit, the intent records its ID). Tool-scoped allows apply to
 // later calls while the conversation revision at request time is unchanged.
 func approvalFor(snap storage.Snapshot, c Conversation, run Run, call provider.ToolCallBlock, args json.RawMessage) (pending *Approval, allowed bool, decided *Approval, err error) {
-	rows, err := snap.Page(approvalConversationKey(c.ID, ""), "", 1000)
+	rows, err := storage.Page(context.Background(), snap, approvalConversationKey(c.ID, ""), "", 1000)
 	if err != nil {
 		return nil, false, nil, err
 	}

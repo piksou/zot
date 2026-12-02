@@ -21,7 +21,7 @@ const anthropicAPIVersion = "2023-06-01"
 // accepts the request; diverging from them causes 429 rate_limit_error
 // or 403 on the very first request.
 const (
-	claudeCodeVersion  = "2.1.280"
+	claudeCodeVersion  = "2.1.290"
 	claudeCodeIdentity = "You are Claude Code, Anthropic's official CLI for Claude."
 )
 
@@ -144,8 +144,9 @@ type anthCacheCtrl struct {
 }
 
 type anthMessage struct {
-	Role    string        `json:"role"`
-	Content []interface{} `json:"content"`
+	Role         string            `json:"role"`
+	Content      []interface{}     `json:"content"`
+	OutputConfig *anthOutputConfig `json:"output_config,omitempty"`
 }
 
 type anthSystemBlock struct {
@@ -168,6 +169,13 @@ type anthThinking struct {
 	// BudgetTokens is only sent for Type=="enabled". Adaptive models
 	// reject it (400), so it is omitted for them.
 	BudgetTokens int `json:"budget_tokens,omitempty"`
+	// Display explicitly opts in to readable summaries on newer Claude models.
+	Display      string               `json:"display,omitempty"`
+	BlockBinding *anthThinkingBinding `json:"block_binding,omitempty"`
+}
+
+type anthThinkingBinding struct {
+	PrefixMismatchBehavior string `json:"prefix_mismatch_behavior"`
 }
 
 // anthOutputConfig carries the effort knob used by adaptive-thinking
@@ -199,7 +207,7 @@ func usesAdaptiveThinking(m Model) bool {
 		return true
 	}
 	id := strings.ToLower(m.ID)
-	for _, marker := range []string{"opus-4-7", "opus-4.7", "opus-4-8", "opus-4.8", "opus-5", "opus.5", "sonnet-5", "fable-5"} {
+	for _, marker := range []string{"opus-4-7", "opus-4.7", "opus-4-8", "opus-4.8", "opus-5", "opus.5", "sonnet-5", "haiku-5-5", "haiku-5.5", "fable-5"} {
 		if strings.Contains(id, marker) {
 			return true
 		}
@@ -232,7 +240,7 @@ func (c *anthropicClient) buildRequest(req Request) (*anthRequest, error) {
 
 	reasoning := ClampReasoningForModel(m, req.Reasoning)
 	adaptive := usesAdaptiveThinking(m)
-	adaptiveEffort := adaptive && !m.AdaptiveThinkingCompat
+	adaptiveEffort := adaptive && (!m.AdaptiveThinkingCompat || miniMaxFlash(m))
 
 	out := &anthRequest{
 		Model:     req.Model,
@@ -316,6 +324,17 @@ func (c *anthropicClient) buildRequest(req Request) (*anthRequest, error) {
 		}
 	}
 
+	// Haiku 5.5 defaults to adaptive thinking unless explicitly disabled.
+	if reasoning == "" && c.Name() == "anthropic" && m.ID == "claude-haiku-5-5" {
+		out.Thinking = &anthThinking{Type: "disabled"}
+	}
+
+	// Newer Claude models default to omitted thinking text even with high
+	// effort. Do not send this Anthropic option to compatible third parties.
+	if req.StreamReasoning && c.Name() == "anthropic" && out.Thinking != nil && out.Thinking.Type != "disabled" {
+		out.Thinking.Display = "summarized"
+	}
+
 	for _, t := range activeToolDefinitions(req.Tools, req.Messages) {
 		name := t.Name
 		if c.oauthTok != "" {
@@ -354,23 +373,35 @@ func (c *anthropicClient) buildRequest(req Request) (*anthRequest, error) {
 	req.Messages = RepairOrphanedToolResults(req.Messages)
 	for _, msg := range req.Messages {
 		renameTools := c.oauthTok != ""
+		preserveThinking := miniMaxFlash(m) || miniMaxTextID(m) == "minimax-m3"
 		switch msg.Role {
 		case RoleUser:
 			out.Messages = append(out.Messages, anthMessage{
 				Role:    "user",
-				Content: convertAnthContent(msg.Content, renameTools),
+				Content: convertAnthContent(msg.Content, renameTools, preserveThinking),
 			})
 		case RoleTool:
 			out.Messages = append(out.Messages, anthMessage{
 				Role:    "user",
-				Content: convertAnthContent(msg.Content, renameTools),
+				Content: convertAnthContent(msg.Content, renameTools, preserveThinking),
 			})
 		case RoleAssistant:
 			out.Messages = append(out.Messages, anthMessage{
 				Role:    "assistant",
-				Content: convertAnthContent(filterAnthAssistantContent(msg.Content), renameTools),
+				Content: convertAnthContent(filterAnthAssistantContent(msg.Content), renameTools, preserveThinking),
 			})
 		}
+	}
+
+	if isClaudeFable52(m.ID) && out.Thinking != nil && out.Thinking.Type == "adaptive" {
+		// Effort changes belong at the end of history, not in the cached
+		// top-level configuration. Signed Claude thinking is not replayed.
+		out.Thinking.BlockBinding = &anthThinkingBinding{PrefixMismatchBehavior: "drop_block"}
+		out.Messages = append(out.Messages, anthMessage{
+			Role: "system", Content: []interface{}{},
+			OutputConfig: &anthOutputConfig{Effort: AnthropicAdaptiveEffort(reasoning)},
+		})
+		out.OutputConfig = &anthOutputConfig{Effort: "low"}
 	}
 
 	// Tag the LAST user message with cache_control. Spends the 4th
@@ -434,10 +465,18 @@ func filterAnthAssistantContent(blocks []Content) []Content {
 	return filtered
 }
 
-func convertAnthContent(blocks []Content, renameTools bool) []interface{} {
+func convertAnthContent(blocks []Content, renameTools, preserveThinking bool) []interface{} {
 	out := make([]interface{}, 0, len(blocks))
 	for _, b := range blocks {
 		switch v := b.(type) {
+		case ReasoningBlock:
+			if preserveThinking && v.ID == miniMaxThinkingID {
+				out = append(out, struct {
+					Type      string `json:"type"`
+					Thinking  string `json:"thinking"`
+					Signature string `json:"signature,omitempty"`
+				}{"thinking", v.Summary, v.Encrypted})
+			}
 		case TextBlock:
 			if v.Text == "" {
 				continue
@@ -568,12 +607,20 @@ func (c *anthropicClient) Stream(ctx context.Context, req Request) (<-chan Event
 				httpReq.Header.Set("x-api-key", c.apiKey)
 			}
 		}
+		if isClaudeFable52(req.Model) {
+			betas := "mid-conversation-output-config-2026-07-01,thinking-binding-controls-2026-08-01"
+			if existing := httpReq.Header.Get("anthropic-beta"); existing != "" {
+				betas = existing + "," + betas
+			}
+			httpReq.Header.Set("anthropic-beta", betas)
+		}
 		// Extra headers (set by anthropic-messages-compatible third parties
 		// — kimi-coding's X-Msh-*, copilot's Editor-Plugin-Version, etc.).
 		// Applied last so callers can override defaults if they really need to.
 		for k, v := range c.headers {
 			httpReq.Header.Set(k, v)
 		}
+		setOpenCodeSessionHeader(httpReq, c.Name(), req.SessionID)
 		return httpReq, nil
 	}
 
@@ -602,6 +649,7 @@ func (c *anthropicClient) runStream(ctx context.Context, resp *http.Response, re
 	if model.ID == "" {
 		model, _ = FindModel("", req.Model)
 	}
+	preserveThinking := miniMaxFlash(model) || miniMaxTextID(model) == "minimax-m3"
 	out <- EventStart{Model: req.Model, Provider: c.Name()}
 
 	raw := make(chan sseEvent, 16)
@@ -612,10 +660,11 @@ func (c *anthropicClient) runStream(ctx context.Context, resp *http.Response, re
 	// interleaved order the model emitted them in (text may come
 	// before OR after tool_use; mixing both happens frequently).
 	type blockEntry struct {
-		kind     string // "text" | "tool_use"
-		textBuf  strings.Builder
-		toolCall ToolCallBlock
-		toolArgs strings.Builder
+		kind      string // "text" | "tool_use"
+		textBuf   strings.Builder
+		toolCall  ToolCallBlock
+		toolArgs  strings.Builder
+		signature strings.Builder
 	}
 	var (
 		blocks     = map[int]*blockEntry{}
@@ -642,6 +691,8 @@ func (c *anthropicClient) runStream(ctx context.Context, resp *http.Response, re
 		for _, idx := range blockOrder {
 			be := blocks[idx]
 			switch be.kind {
+			case "thinking":
+				content = append(content, ReasoningBlock{ID: miniMaxThinkingID, Summary: be.textBuf.String(), Encrypted: be.signature.String()})
 			case "text":
 				if be.textBuf.Len() > 0 {
 					content = append(content, TextBlock{Text: be.textBuf.String()})
@@ -689,11 +740,13 @@ func (c *anthropicClient) runStream(ctx context.Context, resp *http.Response, re
 					_ = json.Unmarshal(b, &idx)
 				}
 				var block struct {
-					Type  string          `json:"type"`
-					ID    string          `json:"id"`
-					Name  string          `json:"name"`
-					Text  string          `json:"text"`
-					Input json.RawMessage `json:"input"`
+					Type      string          `json:"type"`
+					ID        string          `json:"id"`
+					Name      string          `json:"name"`
+					Text      string          `json:"text"`
+					Input     json.RawMessage `json:"input"`
+					Thinking  string          `json:"thinking"`
+					Signature string          `json:"signature"`
 				}
 				if b, ok := payload["content_block"]; ok {
 					_ = json.Unmarshal(b, &block)
@@ -711,7 +764,14 @@ func (c *anthropicClient) runStream(ctx context.Context, resp *http.Response, re
 				case "text":
 					registerBlock(idx, "text")
 				case "thinking":
-					// not surfaced
+					if block.Thinking != "" {
+						out <- EventReasoningDelta{Delta: block.Thinking}
+					}
+					if preserveThinking {
+						be := registerBlock(idx, "thinking")
+						be.textBuf.WriteString(block.Thinking)
+						be.signature.WriteString(block.Signature)
+					}
 				}
 			case "content_block_delta":
 				var idx int
@@ -723,6 +783,7 @@ func (c *anthropicClient) runStream(ctx context.Context, resp *http.Response, re
 					Text        string `json:"text"`
 					PartialJSON string `json:"partial_json"`
 					Thinking    string `json:"thinking"`
+					Signature   string `json:"signature"`
 				}
 				if b, ok := payload["delta"]; ok {
 					_ = json.Unmarshal(b, &d)
@@ -739,7 +800,16 @@ func (c *anthropicClient) runStream(ctx context.Context, resp *http.Response, re
 						out <- EventToolArgs{ID: be.toolCall.ID, Delta: d.PartialJSON}
 					}
 				case "thinking_delta":
-					// Not surfaced in v1.
+					if d.Thinking != "" {
+						out <- EventReasoningDelta{Delta: d.Thinking}
+					}
+					if be, ok := blocks[idx]; ok && be.kind == "thinking" {
+						be.textBuf.WriteString(d.Thinking)
+					}
+				case "signature_delta":
+					if be, ok := blocks[idx]; ok && be.kind == "thinking" {
+						be.signature.WriteString(d.Signature)
+					}
 				}
 			case "content_block_stop":
 				var idx int

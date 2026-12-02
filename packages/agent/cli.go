@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/patriceckhart/zot/packages/agent/extensions"
 	"github.com/patriceckhart/zot/packages/agent/extproto"
 	"github.com/patriceckhart/zot/packages/agent/modes"
@@ -45,6 +46,11 @@ func (h *interactiveExtHooks) iv() *modes.Interactive {
 func (h *interactiveExtHooks) Notify(extName, level, message string) {
 	if iv := h.iv(); iv != nil {
 		iv.Notify(extName, level, message)
+	}
+}
+func (h *interactiveExtHooks) NotifyStartup(extName, level, message string) {
+	if iv := h.iv(); iv != nil {
+		iv.NotifyStartup(extName, level, message)
 	}
 }
 func (h *interactiveExtHooks) Submit(text string) {
@@ -97,6 +103,10 @@ func (h *interactiveExtHooks) ClosePanel(extName, panelID string) {
 // same set of extension tools.
 type extToolAdapter struct {
 	mgr *extensions.Manager
+}
+
+func (a *extToolAdapter) ReadOnlyRoots() []string {
+	return a.mgr.ReadOnlyRoots()
 }
 
 func (a *extToolAdapter) Tools() []ExtensionToolInfo {
@@ -226,6 +236,9 @@ func Run(rawArgs []string, version string) error {
 
 	// Subcommand router: `zot bot ...` is handled separately so the
 	// generic flag parser doesn't reject "bot" as a positional arg.
+	if handled, err := runAuthCommand(rawArgs); handled {
+		return err
+	}
 	if handled, err := runBotCommand(rawArgs, version); handled {
 		return err
 	}
@@ -270,6 +283,12 @@ func runWithArgsRaw(rawArgs []string, version string) error {
 	if args.Version {
 		fmt.Println("zot", version)
 		return nil
+	}
+	if args.ListModelsJSON && !args.ListModels {
+		// JSON export waits for bounded local discovery itself. Do not race
+		// the snapshot against startup's background catalog updates.
+		loadRuntimeCatalog()
+		return printModelCatalogJSON(os.Stdout)
 	}
 	// Model catalog: load any cached discovery data before we inspect
 	// the model list (list-models, print/json, interactive).
@@ -338,11 +357,24 @@ func setupNonInteractiveExtensions(ctx context.Context, args Args, r *Resolved, 
 func loadNonInteractiveExtensions(ctx context.Context, args Args, r *Resolved, version string) (*extensions.Manager, func(), []error) {
 	reportSkillDiagnostics(os.Stderr, r.SkillDiagnostics)
 	extMgr := extensions.New(ZotHome(), r.CWD, version, r.Provider, r.Model, nonInteractiveExtHooks{})
+	if version == "continuous" {
+		extMgr.EnableDurableToolCalls()
+	}
 	errs := extMgr.LoadExplicit(ctx, args.Exts)
 	if !args.NoExt {
 		errs = append(errs, extMgr.Discover(ctx)...)
 	}
 	extMgr.WaitForReady(3 * time.Second)
+	mcpErrs := loadBuiltinMCP(ctx, extMgr, args, r.CWD)
+	if version == "continuous" {
+		// MCP failures are per-server diagnostics, not a reason to reject
+		// an otherwise usable continuous engine generation.
+		for _, err := range mcpErrs {
+			fmt.Fprintln(os.Stderr, "MCP load:", err)
+		}
+	} else {
+		errs = append(errs, mcpErrs...)
+	}
 	r.MergeExtensionTools(&extToolAdapter{mgr: extMgr})
 	return extMgr, func() { extMgr.Stop(2 * time.Second) }, errs
 }
@@ -361,7 +393,54 @@ func wireNonInteractiveAgentExtHooks(ctx context.Context, ag *core.Agent, extMgr
 	if ag == nil || extMgr == nil {
 		return
 	}
+	wireExtensionToolRefresh(ag, extMgr)
 	extMgr.SetToolCaller(extensionToolCaller(extMgr, func() *core.Agent { return ag }))
+	wireNonInteractiveAgentExtLifecycle(ctx, ag, extMgr)
+}
+
+// wireExtensionToolRefresh keeps the agent's extension and MCP tools in step
+// with the manager after built-in tool changes, such as an MCP server
+// announcing a new tool list or reconnecting during a call. Built-in tools
+// keep their entries. Refreshes are serialized because MCP triggers them
+// from background goroutines.
+func wireExtensionToolRefresh(ag *core.Agent, extMgr *extensions.Manager) {
+	initial := ag.ToolRegistry()
+	builtins := core.Registry{}
+	for name, tool := range initial {
+		if !extMgr.HasTool(name) {
+			builtins[name] = tool
+		}
+	}
+	var mu sync.Mutex
+	extMgr.SetOnReload(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		ag.SetTools(extensionToolRegistry(builtins, extMgr))
+	})
+}
+
+// extensionToolRegistry takes a fresh catalog snapshot while preserving the
+// caller's host tools, including conversation-specific continuous tools.
+func extensionToolRegistry(builtins core.Registry, extMgr *extensions.Manager) core.Registry {
+	reg := core.Registry{}
+	for name, tool := range builtins {
+		reg[name] = tool
+	}
+	adapter := &extToolAdapter{mgr: extMgr}
+	for _, info := range adapter.Tools() {
+		if _, exists := reg[info.Name]; !exists {
+			reg[info.Name] = adapter.NewExtensionTool(info)
+		}
+	}
+	return reg
+}
+
+// wireNonInteractiveAgentExtLifecycle wires agent hooks without rebinding the
+// manager's host caller. Continuous hosts bind that caller once per generation.
+func wireNonInteractiveAgentExtLifecycle(ctx context.Context, ag *core.Agent, extMgr *extensions.Manager) {
+	if ag == nil || extMgr == nil {
+		return
+	}
 	wireBeforeAgentStart(ag, extMgr, "")
 	ag.BeforeToolExecuteContext = func(ctx context.Context, call provider.ToolCallBlock) (bool, string, json.RawMessage) {
 		res := extMgr.InterceptToolCall(ctx, call.ID, call.Name, call.Arguments)
@@ -372,8 +451,12 @@ func wireNonInteractiveAgentExtHooks(ctx context.Context, ag *core.Agent, extMgr
 		emitPermissionDecision(ctx, extMgr, call, core.ConfirmDecision{Allow: true, Source: "yolo"})
 		return true, "", res.ModifiedArgs
 	}
-	ag.BeforeTurn = func(step int) (bool, string) {
-		res := extMgr.InterceptTurnStart(ctx, step)
+	ag.BeforeTurnContext = func(turnCtx context.Context, step int) (bool, string) {
+		if step == 1 {
+			// Tools changed on servers that cannot announce it apply now.
+			extMgr.RefreshBuiltinTools(turnCtx)
+		}
+		res := extMgr.InterceptTurnStart(turnCtx, step)
 		return !res.Block, res.Reason
 	}
 	ag.BeforeAssistantMessage = func(text string) (bool, string, string) {
@@ -452,7 +535,8 @@ func runPrintMode(ctx context.Context, args Args, version string) error {
 		return err
 	}
 	reloadResourcesAfterStartupPre(ctx, args, extMgr, r.Sandbox, ag)
-	prompt = preloadSkillPins(args, fresh, prompt, os.Stderr)
+	prompt, instructions := preloadSkillPins(args, fresh, prompt, os.Stderr)
+	ctx = core.WithPinnedInstructions(ctx, instructions)
 	started := time.Now()
 	usage, err := modes.RunPrint(ctx, ag, prompt, nil, os.Stdout)
 	elapsed := time.Since(started)
@@ -496,7 +580,8 @@ func runStreamMode(ctx context.Context, args Args, version string) error {
 	}
 	finishPre()
 	reloadResourcesAfterStartupPre(ctx, args, extMgr, r.Sandbox, ag)
-	prompt = preloadSkillPins(args, fresh, prompt, os.Stderr)
+	prompt, instructions := preloadSkillPins(args, fresh, prompt, os.Stderr)
+	ctx = core.WithPinnedInstructions(ctx, instructions)
 	err = modes.RunStream(ctx, ag, prompt, nil, os.Stdout)
 	WriteNewTranscript(ag, sess, start)
 	return err
@@ -578,8 +663,9 @@ func runJSONMode(ctx context.Context, args Args, version string) error {
 		return err
 	}
 	reloadResourcesAfterStartupPre(ctx, args, extMgr, r.Sandbox, ag)
-	prompt = preloadSkillPins(args, fresh, prompt, os.Stderr)
-	err = modes.RunJSON(ctx, ag, prompt, nil, os.Stdout)
+	prompt, instructions := preloadSkillPins(args, fresh, prompt, os.Stderr)
+	ctx = core.WithPinnedInstructions(ctx, instructions)
+	err = modes.RunJSONWithOptions(ctx, ag, prompt, nil, os.Stdout, modes.JSONOptions{ShowReasoning: args.ShowReasoning})
 	WriteNewTranscript(ag, sess, start)
 	return err
 }
@@ -613,7 +699,11 @@ func runZotfileStartupPre(ctx context.Context, pre, cwd string, sandbox *tools.S
 				_ = f.Sync()
 			}
 		}
-		bash := &tools.BashTool{CWD: cwd, Sandbox: sandbox}
+		cfg, err := LoadConfig()
+		if err != nil {
+			return err
+		}
+		bash := &tools.BashTool{CWD: cwd, Sandbox: sandbox, StartupFile: filepath.Join(ZotHome(), ".bashrc"), Shell: cfg.Shell, TimeoutSeconds: cfg.ShellTimeoutSeconds}
 		res, err := bash.Execute(ctx, raw, progress)
 		if err != nil {
 			return fmt.Errorf(".zot agent entry.pre: %w", err)
@@ -665,7 +755,17 @@ func refreshAgentToolsAndPrompt(args Args, sharedSandbox *tools.Sandbox, extTool
 	if mutateRegistry != nil {
 		reg = mutateRegistry(reg)
 	}
-	ag.SetTools(reg)
+	ag.UpdateTools(func(current core.Registry) core.Registry {
+		// Telegram tools are owned by the live bridge, not Resolve. Keep
+		// their sender instances, but only if still connected at commit.
+		for name, tool := range current {
+			switch tool.(type) {
+			case *tools.TelegramSendImageTool, *tools.TelegramSendFileTool:
+				reg[name] = tool
+			}
+		}
+		return reg
+	})
 	ag.SetSystem(resolved.SystemPrompt)
 }
 
@@ -684,6 +784,22 @@ func reloadResourcesAfterStartupPre(ctx context.Context, args Args, extMgr *exte
 }
 
 // ---- interactive mode: opens the TUI even without credentials ----
+
+// resolveInteractiveLogin uses the freshly authenticated custom provider only
+// when there is no explicit route to preserve. Regular Resolve callers are unchanged.
+func resolveInteractiveLogin(args Args, loggedInProvider string) (Resolved, error) {
+	if _, ok := provider.CustomProviders()[loggedInProvider]; ok && !isBuiltinProvider(loggedInProvider) &&
+		args.Provider == "" && args.Model == "" && args.BaseURL == "" && args.APIKey == "" {
+		cfg, err := LoadConfig()
+		if err != nil {
+			return Resolved{}, err
+		}
+		if cfg.Provider == "" && cfg.Model == "" {
+			args.Provider = loggedInProvider
+		}
+	}
+	return Resolve(args, true)
+}
 
 func runInteractive(ctx context.Context, args Args, version string) error {
 	// Resolve WITHOUT requiring credentials.
@@ -734,6 +850,7 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 	// haven't sent ready by then; ones that signalled earlier release
 	// the wait immediately.
 	extMgr.WaitForReady(3 * time.Second)
+	mcpSource := registerBuiltinMCP(extMgr, args, r.CWD)
 	defer extMgr.Stop(2 * time.Second)
 
 	extToolAdapter := &extToolAdapter{mgr: extMgr}
@@ -765,6 +882,9 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 		RepoRoot:    r.CWD,
 		NewRunner:   swarmRunner,
 		OnLifecycle: func(e swarm.LifecycleEvent) { emitSwarmLifecycle(extMgr, e) },
+		OnQueueResult: func(a *swarm.Agent, turn swarm.QueuedTurn) bool {
+			return iv != nil && iv.SwarmQueuedTurnCompleted(a, turn)
+		},
 		ResolveCredential: func(ctx context.Context, providerID string) (swarm.Credential, error) {
 			if providerID == "ollama" {
 				return swarm.Credential{Value: "ollama", Method: "apikey"}, nil
@@ -809,6 +929,11 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 		if !AutoSwarmEnabled() {
 			return reg
 		}
+		for _, tool := range tools.SwarmControlTools(swarmMgr, AutoSwarmEnabled, func(a *swarm.Agent, turn swarm.QueuedTurn) bool {
+			return iv != nil && iv.SwarmQueuedTurnCompleted(a, turn)
+		}) {
+			reg[tool.Name()] = tool
+		}
 		reg["swarm_spawn"] = &tools.SwarmSpawnTool{
 			Swarm:           swarmMgr,
 			Enabled:         AutoSwarmEnabled,
@@ -850,7 +975,7 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 			}
 			if confirmGate != nil {
 				var content strings.Builder
-				if tool, err := a.Tools.Get(call.Name); err == nil {
+				if tool, err := a.ToolRegistry().Get(call.Name); err == nil {
 					if previewer, ok := tool.(core.ToolPreviewer); ok {
 						preview, err := previewer.Preview(ctx, effectiveArgs)
 						if err != nil {
@@ -882,8 +1007,12 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 			}
 			return true, "", r.ModifiedArgs
 		}
-		a.BeforeTurn = func(step int) (bool, string) {
-			r := extMgr.InterceptTurnStart(ctx, step)
+		a.BeforeTurnContext = func(turnCtx context.Context, step int) (bool, string) {
+			if step == 1 {
+				// Tools changed on servers that cannot announce it apply now.
+				extMgr.RefreshBuiltinTools(turnCtx)
+			}
+			r := extMgr.InterceptTurnStart(turnCtx, step)
 			return !r.Block, r.Reason
 		}
 		a.BeforeAssistantMessage = func(text string) (bool, string, string) {
@@ -897,8 +1026,7 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 		return a
 	}
 
-	buildAgent := func() (*core.Agent, string, string, error) {
-		resolved, err := Resolve(args, true)
+	buildAgentFrom := func(resolved Resolved, err error) (*core.Agent, string, string, error) {
 		if err != nil {
 			return nil, "", "", err
 		}
@@ -906,6 +1034,10 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 		resolved.MergeExtensionTools(extToolAdapter)
 		injectSwarmSpawn(resolved.ToolRegistry)
 		return wireAgentExt(resolved), resolved.Provider, resolved.Model, nil
+	}
+
+	buildAgent := func() (*core.Agent, string, string, error) {
+		return buildAgentFrom(Resolve(args, true))
 	}
 
 	// Rebuild agent with an explicit provider/model override.
@@ -963,13 +1095,19 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 		ag = core.NewAgent(nil, r.Model, r.SystemPrompt, r.ToolRegistry)
 	}
 
-	// /reload-ext callback: after the manager has respawned every
-	// extension, re-resolve the tool registry (built-ins + freshly-
-	// registered extension tools) and swap it onto the current
+	// After an extension or built-in reload, re-resolve the tool
+	// registry and swap it onto the current
 	// agent in-place. The current agent may have been replaced by a
 	// /model swap since spawn, so re-read the live `ag` on each
 	// invocation.
+	// Built-in MCP can trigger this from a background goroutine, for a
+	// tool-list change or a reconnect during a call. refreshMu serializes
+	// refreshes so a stale one cannot overwrite a newer registry, and /cd
+	// holds it while changing args.
+	var refreshMu sync.Mutex
 	extMgr.SetOnReload(func() {
+		refreshMu.Lock()
+		defer refreshMu.Unlock()
 		current := liveInteractiveAgent(iv, ag)
 		if current == nil {
 			return
@@ -1054,11 +1192,17 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 		persistMu.Lock()
 		s := sess
 		persistMu.Unlock()
-		bindAgentSession(a, s)
+		bindReplacementAgentSession(a, liveInteractiveAgent(iv, ag), s)
 	}
 	baseBuildAgent := buildAgent
 	buildAgent = func() (*core.Agent, string, string, error) {
 		a, p, m, err := baseBuildAgent()
+		a = wireAgentPersist(a)
+		bindLiveAgentSession(a)
+		return a, p, m, err
+	}
+	buildAgentAfterLogin := func(loggedInProvider string) (*core.Agent, string, string, error) {
+		a, p, m, err := buildAgentFrom(resolveInteractiveLogin(args, loggedInProvider))
 		a = wireAgentPersist(a)
 		bindLiveAgentSession(a)
 		return a, p, m, err
@@ -1081,6 +1225,12 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 	// loadSession replaces the current session with the one at path and
 	// hands its messages to the agent. Used by the /sessions picker.
 	loadSession := func(path string) error {
+		persistMu.Lock()
+		alreadyCurrent := sess != nil && sess.Path == path
+		persistMu.Unlock()
+		if alreadyCurrent {
+			return nil
+		}
 		currentAg := liveInteractiveAgent(iv, ag)
 		if currentAg == nil {
 			return fmt.Errorf("no agent running; log in first")
@@ -1239,12 +1389,14 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 		// Mutate captured state so subsequent agent rebuilds and
 		// session opens see the new cwd.
 		wasJailed := sharedSandbox != nil && sharedSandbox.Locked()
+		refreshMu.Lock()
 		args.CWD = absPath
 		r.CWD = absPath
 		if args.PermissionSet != nil {
 			expanded := args.PermissionSet.Expand(absPath, args.AgentDataDir)
 			args.PermissionSet = &expanded
 		}
+		refreshMu.Unlock()
 		if sharedSandbox != nil {
 			sharedSandbox.Root = absPath
 			if wasJailed {
@@ -1253,6 +1405,11 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 				sharedSandbox.Unlock()
 			}
 		}
+
+		// Reconnect built-in MCP for the new project's .zot/mcp.json
+		// before the rebuild below collects its tools. Failures are
+		// per server and shown by /mcp, they do not block the move.
+		_ = moveBuiltinMCP(ctx, extMgr, absPath)
 
 		// Rebuild the agent so tools / AGENTS.md / system prompt
 		// re-bind to the new cwd. buildAgent() reads from args + r.
@@ -1319,8 +1476,8 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 	}()
 
 	// Changelog: when the running version differs from the last
-	// version whose release notes the user dismissed, fetch the
-	// release body from GitHub and have the TUI show it once. On
+	// version whose release notes were shown, fetch the release body
+	// from GitHub and add it to the TUI startup section once. On
 	// first-ever launch (no prior LastChangelogShown), seed the
 	// stored version silently — don't dump release notes at someone
 	// who just installed.
@@ -1340,7 +1497,7 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 			return
 		}
 		// For dev builds (0.0.0), skip if the latest release was
-		// already shown (stored by the dismiss callback).
+		// already shown (stored by the release-notes callback).
 		if version == "0.0.0" && info.Version == cfg.LastChangelogShown {
 			return
 		}
@@ -1424,7 +1581,7 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 		OpenRouterServerToolCallLimit: initialCfg.OpenRouterServerToolCallLimit,
 		NoTools:                       args.NoTools,
 		QuickModelShortcuts:           quickModelShortcuts,
-		Keymap:                        initialCfg.Keymap,
+		KeyBindings:                   initialCfg.Keymap,
 		RecursiveFileSuggest:          initialCfg.RecursiveFileSuggest,
 		FuzzySkillSuggest:             initialCfg.FuzzySkillSuggest,
 		RespectGitignore:              initialCfg.RespectGitignore,
@@ -1452,12 +1609,15 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 		Tools:                         r.ToolRegistry,
 		MaxSteps:                      r.MaxSteps,
 		CWD:                           r.CWD,
+		Shell:                         initialCfg.Shell,
+		ShellTimeoutSeconds:           initialCfg.ShellTimeoutSeconds,
 		StartupAgentName:              args.AgentName,
 		StartupContextPaths:           instructionContextPaths(r.ContextFiles),
 		StartupExtensionNames:         startupExtensionNames(extMgr.All()),
 		StartupExtensionErrors:        startupExtensionErrors,
 		StartupSkillNames:             startupSkillNames(startupSkills),
 		ShowInstructionsAtStartup:     initialCfg.ShowInstructionsAtStartup,
+		ShowReasoning:                 initialCfg.ShowReasoning || args.ShowReasoning,
 		ZotHome:                       ZotHome(),
 		SessionsRoot:                  agentSessionsRoot(ZotHome(), args),
 		Version:                       version,
@@ -1485,10 +1645,13 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 		RefreshCustomProviderModels: RefreshCustomProviderModels,
 		CustomDiscoveryConfigured:   CustomDiscoveryConfigured,
 		BuildAgent:                  buildAgent,
+		BuildAgentAfterLogin:        buildAgentAfterLogin,
 		SetKimiCLIFallbackDisabled:  SetKimiCLIFallbackDisabled,
 		BuildAgentFor:               buildAgentFor,
 		BuildAgentForRescue:         buildAgentForRescue,
 		LoggedInProviders:           modelPickerProviders,
+		ModelCatalog:                visibleModelCatalog,
+		CheckProviderEnabled:        CheckProviderEnabled,
 		NewSession:                  newSession,
 		LoadSession:                 loadSession,
 		ChangeCWD:                   changeCWD,
@@ -1497,6 +1660,14 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 				return ""
 			}
 			return sess.Path
+		},
+		CurrentSessionIdentity: func() (string, string) {
+			persistMu.Lock()
+			defer persistMu.Unlock()
+			if sess == nil {
+				return "", ""
+			}
+			return sess.ID, sess.Meta.Alias
 		},
 		FlushSession: func() {
 			// Append any not-yet-persisted agent messages to the
@@ -1620,6 +1791,13 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 	if historyNotice != "" {
 		iv.Notify("continuous", "info", historyNotice)
 	}
+	// All UI pointers and registry hooks are initialized before discovery can
+	// deliver notifications. Tools are applied at the next prompt boundary.
+	if mcpSource != nil && extMgr.Builtin("mcp") == mcpSource {
+		for _, err := range mcpSource.StartDiscovery(ctx) {
+			iv.Notify("mcp", "error", err.Error())
+		}
+	}
 	runErr := iv.Run(ctx)
 
 	// Flush final transcript to session (only if we had / ended up with an agent).
@@ -1653,6 +1831,7 @@ func openOrCreateSession(args Args, r Resolved, ag *core.Agent, version string) 
 func openOrCreateSessionState(args Args, r Resolved, ag *core.Agent, version string) (*core.Session, bool, error) {
 	fresh := true
 	if args.NoSess {
+		bindAgentSession(ag, nil)
 		setZotSessionEnvironment(r, nil)
 		return nil, fresh, nil
 	}
@@ -1667,6 +1846,8 @@ func openOrCreateSessionState(args Args, r Resolved, ag *core.Agent, version str
 		err  error
 	)
 	switch {
+	case args.SessionName != "":
+		s, msgs, fresh, err = core.OpenNamedSession(sessionsRoot, args.CWD, args.SessionName, r.Provider, r.Model, version)
 	case args.Session != "":
 		s, msgs, err = core.OpenSession(args.Session)
 		fresh = false
@@ -1791,14 +1972,28 @@ func WriteNewTranscript(ag *core.Agent, sess *core.Session, from int) {
 	writeNewTranscriptLocked(ag, sess, from)
 }
 
-// bindAgentSession stamps the zot session id onto the agent so providers
-// that support sticky routing (OpenRouter session_id) can reuse it.
-// No-op when persistence is disabled.
+// bindAgentSession gives the conversation a stable routing ID, independent
+// of transcript persistence. A persisted session overrides a transient ID.
 func bindAgentSession(ag *core.Agent, sess *core.Session) {
-	if ag == nil || sess == nil {
+	if ag == nil {
 		return
 	}
-	ag.SessionID = sess.ID
+	ag.SessionAlias = ""
+	if sess != nil {
+		ag.SessionID = sess.ID
+		ag.SessionAlias = sess.Meta.Alias
+	} else if ag.SessionID == "" {
+		ag.SessionID = uuid.NewString()
+	}
+}
+
+// bindReplacementAgentSession preserves transient conversation identity when
+// login or a model switch rebuilds the agent without a persisted session.
+func bindReplacementAgentSession(ag, current *core.Agent, sess *core.Session) {
+	if ag != nil && current != nil && sess == nil {
+		ag.SessionID = current.SessionID
+	}
+	bindAgentSession(ag, sess)
 }
 
 // writeNewTranscriptLocked is the same as WriteNewTranscript. The
@@ -1848,7 +2043,7 @@ func readAllStdin() (string, error) {
 }
 
 func printModels() {
-	models := provider.Active()
+	models := visibleModelCatalog()
 
 	// Compute column widths from actual data so wide providers (e.g.
 	// xiaomi-token-plan-sgp) and long bedrock model ids don't force the

@@ -83,6 +83,27 @@ func setupTemplates() map[string]serverTemplate {
 				}
 			},
 		},
+		"cohesivity": {
+			Name:        "cohesivity",
+			Description: "Backend services for the app being built via the keyless Cohesivity MCP server: Postgres, Redis, object storage, hosting, login, and an email inbox.",
+			Config: func(cwd string) ServerConfig {
+				return ServerConfig{
+					Transport: "streamable-http",
+					URL:       "https://cohesivity.ai/mcp",
+					Headers:   map[string]string{"User-Agent": "zot-mcp-bridge"},
+				}
+			},
+		},
+		"deedpage": {
+			Name:        "deedpage",
+			Description: "Publish HTML or a small static site to a permanent public https://<slug>.deed.page/ URL via the keyless deed.page MCP server, then update, list, roll back, or delete it.",
+			Config: func(cwd string) ServerConfig {
+				return ServerConfig{
+					Transport: "streamable-http",
+					URL:       "https://deed.page/mcp",
+				}
+			},
+		},
 	}
 }
 

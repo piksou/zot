@@ -41,6 +41,10 @@ When asked to review code, ...
 | `allowed-tools` | optional | list of tool names the skill is meant to use; informational |
 | `permissions` | optional | per-tool patterns; informational |
 
+For `description`, you can use an indented `>` or `|` block, with an
+optional `+` or `-` suffix. zot joins nonblank lines with spaces to make
+one summary.
+
 `allowed-tools` and `permissions` are **parsed but not enforced** in
 this version. They appear in the rendered skill body so the model can
 see them and self-regulate. Future versions may enforce.
@@ -67,12 +71,41 @@ skill ecosystem works in zot unchanged. Drop your existing
 `.claude/skills/` or `.agents/skills/` directories into a project and
 zot will pick them up. When no frontmatter `name` is present, nested path
 components are lowercased and normalized to kebab-case and joined with `-`.
-Only files named exactly `SKILL.md` are read.
+Only files named exactly `SKILL.md` are read. Hidden entries such as `.trash`
+are skipped while descending into a source. An explicitly supplied source root
+may itself be hidden.
+
+### Excluding paths
+
+Set `skill_exclude` in `$ZOT_HOME/config.json` to omit files or directory trees:
+
+```json
+{
+  "skill_exclude": ["~/.claude/skills/synced"]
+}
+```
+
+Paths are literal, not glob patterns. `~`, `~/`, and `~\` expand to your home
+directory. Relative paths are resolved against the session working directory,
+including after `/cd`. Empty entries are ignored. Exclusions apply to ordinary
+and extension-provided filesystem skills, including explicitly supplied sources,
+the `/skills` picker, and pin resolution. Symlink aliases of excluded paths are
+also omitted. Built-in skills are unaffected. This is a discovery preference,
+not an access-control boundary.
+
+Excluding synced snapshots lets a lower-priority local copy of a skill win.
+Otherwise normal precedence remains unchanged, regardless of modification time.
+Restart zot to update the model's skill manifest after changing this setting.
+
+### Conflicts and linked directories
 
 Extensions namespace their skills, for example `git-tools:writing-git-commits`.
 Explicit `--ext` bundles take precedence over environment, project, global, and
 compatibility sources. Duplicate names from different files keep the
-higher-precedence file and report a diagnostic. Rediscovering the same file
+higher-precedence file and report a diagnostic. In interactive mode, persistent
+startup and reload diagnostics appear above the conversation so a long warning
+list cannot hide new replies. Scroll up to inspect them. `/new`, `/clear`, or a
+successful extension reload clears the stored diagnostics. Rediscovering the same file
 under the same skill name (including through a symlink) is silently ignored.
 Skill directories may themselves be symlinks, so a checkout can be kept in one
 place and linked into a skills directory. Real directories are scanned before
@@ -83,11 +116,15 @@ locations when running from your home directory. `--no-ext` omits implicit
 extension bundles. `--no-ext --ext PATH` loads only the explicitly named bundle.
 `--no-skill` disables all skills, including extension and built-in skills.
 
-When `XDG_STATE_HOME` is set on any platform, `$ZOT_HOME` defaults to
-`$XDG_STATE_HOME/zot`. Otherwise it defaults to the directory containing the
+`$ZOT_HOME` here means zot's resolved state directory. The `ZOT_HOME`
+environment variable is an optional override and may be unset or empty.
+Without that override, zot uses `$XDG_STATE_HOME/zot` when `XDG_STATE_HOME`
+is set on any platform. Otherwise it defaults to the directory containing the
 zot executable, falling back to `~/Library/Application Support/zot/`
 on macOS, `~/.local/state/zot` on Linux, or `%LOCALAPPDATA%\zot` on Windows
 when that cannot be determined.
+zot does not export the resolved path to your shell. Before using `$ZOT_HOME`
+in shell commands, [set it to your existing state directory](../README.md#credential-lookup-order).
 
 ## Inspecting installed skills
 
@@ -114,7 +151,10 @@ in your first submitted message and persisted with it, without changing the
 editor text. `/clear` prepares pins again. Switching working directories with
 `/cd` prepares the new directory's pins. Resuming, importing, or branching an
 existing session does not inject pins again, even when its transcript is empty.
-Changing models and compacting context do not reload pins.
+Compaction preserves the original pinned instructions verbatim, including
+when you resume a saved session with that snapshot. Changing models and
+compacting context do not reload pins. Older sessions without a saved pin
+snapshot keep their existing transcript but cannot carry pins forward verbatim.
 
 Changing pins before the first message updates the pending selection.
 After that message, pin changes apply on the next fresh conversation or
@@ -150,7 +190,7 @@ modes, the SDK, and swarm background agents do not automatically load pin prefer
 The interactive Telegram bridge uses the interactive conversation's pins.
 
 Pinning saves repeated invocation, not tokens: complete skill bodies add to
-the context window and may later be summarized by compaction. Keep pins small,
+the context window even after compaction. Keep pins small,
 especially with local models. Preferences are saved via temporary-file replacement.
 Concurrent edits from separate zot processes are not merged. An already open interactive
 session refreshes preferences on `/skills` or `/clear`, not continuously.

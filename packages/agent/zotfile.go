@@ -23,7 +23,6 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/patriceckhart/zot/packages/agent/tools"
 	"github.com/patriceckhart/zot/packages/provider"
-	"github.com/patriceckhart/zot/packages/provider/auth"
 	"github.com/patriceckhart/zot/packages/tui"
 	"golang.org/x/term"
 )
@@ -279,19 +278,16 @@ func applyZotfileModelRequirements(args *Args, m ZotfileManifest) error {
 }
 
 func prepareRuntimeCatalog() {
+	loadRuntimeCatalog()
+	RefreshModelsAsync()
+}
+
+// loadRuntimeCatalog loads persisted metadata without starting background work.
+func loadRuntimeCatalog() {
 	LoadCachedModels()
 	LoadUserModels()
-	if cps := provider.CustomProviders(); len(cps) > 0 {
-		var names []string
-		for name := range cps {
-			if !isBuiltinProvider(name) {
-				names = append(names, name)
-			}
-		}
-		auth.SetExtraAPIKeyProviders(names)
-	}
+	registerCustomAPIKeyProviders()
 	ValidateAndRepairConfig()
-	RefreshModelsAsync()
 }
 
 func zotPack(dir, out string) error {

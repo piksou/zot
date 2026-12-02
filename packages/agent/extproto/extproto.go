@@ -27,10 +27,11 @@ type Frame struct {
 }
 
 type HelloFromExt struct {
-	Type         string   `json:"type"`
-	Name         string   `json:"name"`
-	Version      string   `json:"version"`
-	Capabilities []string `json:"capabilities,omitempty"`
+	RequestTransform *RequestTransformOptions `json:"request_transform,omitempty"`
+	Type             string                   `json:"type"`
+	Name             string                   `json:"name"`
+	Version          string                   `json:"version"`
+	Capabilities     []string                 `json:"capabilities,omitempty"`
 }
 
 type RegisterCommandFromExt struct {
@@ -144,6 +145,8 @@ type NotifyFromExt struct {
 	Type    string `json:"type"`
 	Level   string `json:"level"`
 	Message string `json:"message"`
+	// Startup keeps delayed initialization notes above the conversation.
+	Startup bool `json:"startup,omitempty"`
 }
 
 // ClearNotesFromExt is a spontaneous frame an extension can send to
@@ -227,6 +230,7 @@ type CallToolFromExt struct {
 	Name     string          `json:"name"`
 	Args     json.RawMessage `json:"args"`
 	ParentID string          `json:"parent_id,omitempty"`
+	Key      string          `json:"key,omitempty"`
 }
 
 // ToolResultFromHost is correlated to CallToolFromExt, not to a model call.
@@ -247,6 +251,7 @@ type EventResult struct {
 }
 
 type EventFromHost struct {
+	SessionAlias    string          `json:"session_alias,omitempty"`
 	SessionID       string          `json:"session_id,omitempty"`
 	AgentRunID      string          `json:"agent_run_id,omitempty"`
 	Queued          bool            `json:"queued,omitempty"`
@@ -280,6 +285,7 @@ type EventFromHost struct {
 }
 
 type EventInterceptFromHost struct {
+	SessionAlias    string          `json:"session_alias,omitempty"`
 	SystemPrompt    *string         `json:"system_prompt,omitempty"`
 	OriginExtension string          `json:"origin_extension,omitempty"`
 	SessionID       string          `json:"session_id,omitempty"`

@@ -125,7 +125,7 @@ func (d *AttachedDriver) prompt(ctx context.Context, agent *core.Agent, prompt s
 	if err != nil {
 		return err
 	}
-	watch, err := d.Client.Watch(ctx, d.ConversationID, snap.Revision)
+	watch, err := d.Client.watch(ctx, d.ConversationID, snap.Revision, true)
 	if err != nil {
 		return err
 	}
@@ -141,7 +141,7 @@ func (d *AttachedDriver) prompt(ctx context.Context, agent *core.Agent, prompt s
 	d.status(ws.describe())
 	defer d.status("")
 	seen := map[string]bool{}
-	streamed := ""
+	var streamed partialStream
 	// progress is the last committed tool output per call, so only the
 	// new tail is rendered.
 	progress := map[string]string{}
@@ -184,6 +184,12 @@ func (d *AttachedDriver) prompt(ctx context.Context, agent *core.Agent, prompt s
 				sink(core.EvDone{})
 				return attachedSubmissionError(s.State, latest.Run)
 			}
+			if cm.Revision == 0 {
+				if p, ok := PartialFromCommit(cm, d.ConversationID); ok && p.PreviewAfter >= last {
+					streamed.apply(p, sink)
+				}
+				continue
+			}
 			last = cm.Revision
 			if ws.apply(cm, d.ConversationID) {
 				d.status(ws.describe())
@@ -196,22 +202,14 @@ func (d *AttachedDriver) prompt(ctx context.Context, agent *core.Agent, prompt s
 					delta = p.Text[len(prev):]
 				}
 				if delta != "" {
-					sink(core.EvToolProgress{ID: p.CallID, Text: delta})
+					sink(projectToolProgress(p, delta))
 				}
 			}
 			// Streamed text arrives as partial records; render the delta since
 			// the last one. A completed attempt clears the record and the
 			// assistant entry replaces the streamed text in the same commit.
 			if p, ok := PartialFromCommit(cm, d.ConversationID); ok && !p.Final && p.RunID != "" {
-				if strings.HasPrefix(p.Text, streamed) {
-					if delta := p.Text[len(streamed):]; delta != "" {
-						if streamed == "" {
-							sink(core.EvAssistantStart{})
-						}
-						sink(core.EvTextDelta{Delta: delta})
-					}
-				}
-				streamed = p.Text
+				streamed.apply(p, sink)
 			}
 			entries := EntriesFromCommit(cm, d.ConversationID)
 			var fresh []Entry
@@ -228,7 +226,7 @@ func (d *AttachedDriver) prompt(ctx context.Context, agent *core.Agent, prompt s
 				if e.Type == entryAssistant {
 					// The streamed text is now committed; the message event
 					// below replaces it in the view.
-					streamed = ""
+					streamed.reset()
 				}
 			}
 			ProjectEntryEvents(fresh, sink)
@@ -272,7 +270,7 @@ func (d *AttachedDriver) prompt(ctx context.Context, agent *core.Agent, prompt s
 // host no longer retains that history, the view is reloaded from a fresh
 // snapshot and watched from there; entries already in it are marked seen.
 func (d *AttachedDriver) rewatch(ctx context.Context, agent *core.Agent, last *uint64, seen map[string]bool) (<-chan storage.Commit, error) {
-	if w, err := d.Client.Watch(ctx, d.ConversationID, *last); err == nil {
+	if w, err := d.Client.watch(ctx, d.ConversationID, *last, true); err == nil {
 		return w, nil
 	} else if ctx.Err() != nil {
 		return nil, err
@@ -285,5 +283,5 @@ func (d *AttachedDriver) rewatch(ctx context.Context, agent *core.Agent, last *u
 		seen[e.ID] = true
 	}
 	*last = snap.Revision
-	return d.Client.Watch(ctx, d.ConversationID, snap.Revision)
+	return d.Client.watch(ctx, d.ConversationID, snap.Revision, true)
 }

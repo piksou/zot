@@ -40,14 +40,16 @@ import (
 // extension's executable. It tells zot how to launch the extension
 // and provides display metadata.
 type Manifest struct {
-	Name        string   `json:"name"`
-	Version     string   `json:"version,omitempty"`
-	Exec        string   `json:"exec"`               // executable path, relative to manifest dir
-	Args        []string `json:"args,omitempty"`     // extra argv passed to exec
-	Language    string   `json:"language,omitempty"` // informational ("go", "python", "typescript", ...)
-	Enabled     *bool    `json:"enabled,omitempty"`  // nil = enabled
-	Description string   `json:"description,omitempty"`
-	Skills      []string `json:"skills,omitempty"`
+	// Declaring a transform here also fails closed when startup fails.
+	RequestTransform *extproto.RequestTransformOptions `json:"request_transform,omitempty"`
+	Name             string                            `json:"name"`
+	Version          string                            `json:"version,omitempty"`
+	Exec             string                            `json:"exec"`               // executable path, relative to manifest dir
+	Args             []string                          `json:"args,omitempty"`     // extra argv passed to exec
+	Language         string                            `json:"language,omitempty"` // informational ("go", "python", "typescript", ...)
+	Enabled          *bool                             `json:"enabled,omitempty"`  // nil = enabled
+	Description      string                            `json:"description,omitempty"`
+	Skills           []string                          `json:"skills,omitempty"`
 }
 
 // IsEnabled returns the manifest's effective enabled state. Default
@@ -70,10 +72,16 @@ type Extension struct {
 	logFile  *os.File
 	helloAck bool
 	// Set during the handshake, before the extension is published.
-	toolCancel bool
-	callTool   bool
-	commands   []extproto.RegisterCommandFromExt
-	tools      []extproto.RegisterToolFromExt
+	toolCancel       bool
+	panelResize      bool
+	callTool         bool
+	requestTransform bool
+	requestHandshake bool
+	requestClosed    bool
+	requestOptions   extproto.RequestTransformOptions
+	pendingTransform map[string]chan extproto.RequestTransformResponseFromExt
+	commands         []extproto.RegisterCommandFromExt
+	tools            []extproto.RegisterToolFromExt
 
 	// readyCh is closed when the extension sends a ReadyFromExt
 	// frame, or when the host gives up waiting (registrationGrace).
@@ -162,9 +170,12 @@ type Manager struct {
 	model      string
 	hooks      HostHooks
 
-	mu       sync.RWMutex
-	ext      map[string]*Extension // keyed by manifest name
-	extOrder []*Extension          // successful load order
+	mu                sync.RWMutex
+	ext               map[string]*Extension // keyed by manifest name
+	extOrder          []*Extension          // successful load order
+	requestTransforms []*Extension          // retained across crashes and failed reloads
+	builtins          map[string]Builtin
+	builtinMu         sync.Mutex // serializes built-in reload and shutdown
 
 	// commandIndex maps a lower-cased slash-command name (without the
 	// leading /) to its canonical registration. First-come-first-served:
@@ -184,12 +195,14 @@ type Manager struct {
 	// the freshly-registered extension tools.
 	onReload func()
 	// callTool is wired by the active host mode, not by the extension registry.
-	callTool    func(context.Context, string, string, json.RawMessage) extproto.ToolResultFromHost
-	callOrigins map[string]string
+	callTool         func(context.Context, string, string, json.RawMessage) extproto.ToolResultFromHost
+	callOrigins      map[string]string
+	durableToolCalls atomic.Bool
 
 	// lifecycleMu serializes session boundaries and notification enqueue order.
 	lifecycleMu   sync.Mutex
 	sessionID     string
+	sessionAlias  string
 	sessionCWD    string
 	sequence      uint64
 	sessionClosed bool
@@ -454,6 +467,10 @@ func (m *Manager) loadOne(ctx context.Context, dir string) error {
 		eventSubs:        map[string]struct{}{},
 		interceptSubs:    map[string]struct{}{},
 	}
+	if mf.RequestTransform != nil {
+		ext.requestOptions = *mf.RequestTransform
+		m.registerRequestTransform(ext)
+	}
 	if mf.Exec != "" {
 		if err := m.spawn(ctx, ext); err != nil {
 			language := ""
@@ -558,9 +575,8 @@ func (m *Manager) LoadExplicit(ctx context.Context, paths []string) []error {
 	return errs
 }
 
-// SetOnReload registers a callback fired after a successful Reload.
-// Hosts use it to rebuild the agent's tool registry with freshly-
-// registered extension tools.
+// SetOnReload registers a callback fired after extension or built-in reloads.
+// Hosts use it to rebuild the agent's live tool registry.
 func (m *Manager) SetOnReload(fn func()) {
 	m.mu.Lock()
 	m.onReload = fn
@@ -578,8 +594,9 @@ type ReloadStats struct {
 // Reload tears down every running extension, re-reads the manifests
 // from disk, respawns everyone (including the --ext paths remembered
 // from LoadExplicit), waits up to grace for ready signals, and
-// invokes the SetOnReload callback so the host can rebuild its tool
-// registry. The manager's internal maps are cleared before the
+// replays session_start for the active conversation, and invokes the
+// SetOnReload callback so the host can rebuild its tool registry.
+// The manager's internal maps are cleared before the
 // new load to ensure a clean slate.
 //
 // Safe to call concurrently with normal host operations: the lock is
@@ -630,6 +647,7 @@ func (m *Manager) Reload(ctx context.Context, grace time.Duration) ReloadStats {
 		readyDeadline = time.Now().Add(3 * time.Second)
 	}
 	m.WaitForReady(time.Until(readyDeadline))
+	m.replaySessionStart()
 
 	m.mu.RLock()
 	for _, ext := range m.ext {
@@ -641,6 +659,7 @@ func (m *Manager) Reload(ctx context.Context, grace time.Duration) ReloadStats {
 	}
 	m.mu.RUnlock()
 
+	m.closeShadowedBuiltins()
 	if callback != nil {
 		callback()
 	}
@@ -766,14 +785,16 @@ func (m *Manager) spawn(ctx context.Context, ext *Extension) error {
 	started = true
 	ext.cmd = cmd
 	stdin = newOrderedPipe(stdin)
+	ext.mu.Lock()
 	ext.stdin = stdin
+	ext.mu.Unlock()
 	ext.stdout = stdout
 
 	// Hello handshake. Read the extension's HelloFromExt synchronously
 	// so we can fail fast on a broken extension; everything after is
 	// processed in the read goroutine.
 	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), extproto.RequestTransformFrameLimit)
 	if !scanner.Scan() {
 		if err := scanner.Err(); err != nil {
 			return fmt.Errorf("read hello (stderr log: %s): %w", logPath, err)
@@ -785,6 +806,9 @@ func (m *Manager) spawn(ctx context.Context, ext *Extension) error {
 		}
 		return fmt.Errorf("extension closed stdout before hello without exiting (stderr log: %s)", logPath)
 	}
+	if len(scanner.Bytes()) >= 4*1024*1024 {
+		return fmt.Errorf("hello exceeds frame limit")
+	}
 	var hello extproto.HelloFromExt
 	if err := json.Unmarshal(scanner.Bytes(), &hello); err != nil {
 		return fmt.Errorf("parse hello (stderr log: %s): %w", logPath, err)
@@ -795,12 +819,30 @@ func (m *Manager) spawn(ctx context.Context, ext *Extension) error {
 	// Trust the manifest's name; ignore mismatch from the hello.
 	ext.helloAck = true
 	ext.toolCancel = slices.Contains(hello.Capabilities, "tool_cancel")
+	ext.panelResize = slices.Contains(hello.Capabilities, "panel_resize")
 	ext.callTool = slices.Contains(hello.Capabilities, "call_tool")
+	ext.mu.Lock()
+	ext.requestTransform = slices.Contains(hello.Capabilities, "request_transform")
+	if ext.Manifest.RequestTransform == nil && hello.RequestTransform != nil {
+		ext.requestOptions = *hello.RequestTransform
+	}
+	ext.mu.Unlock()
+	if ext.requestTransform {
+		pipe := stdin.(*orderedPipe)
+		pipe.mu.Lock()
+		pipe.limit = extproto.RequestTransformFrameLimit
+		pipe.mu.Unlock()
+		m.registerRequestTransform(ext)
+	}
 
+	capabilities := []string{"call_tool", "request_transform", "prepend_user_context"}
+	if m.durableToolCalls.Load() {
+		capabilities = append(capabilities, "call_tool_durable")
+	}
 	ack, _ := extproto.Encode(extproto.HelloAckFromHost{
 		Type:            "hello_ack",
 		ProtocolVersion: extproto.ProtocolVersion,
-		Capabilities:    []string{"call_tool"},
+		Capabilities:    capabilities,
 		ZotVersion:      m.zotVersion,
 		Provider:        m.provider,
 		Model:           m.model,
@@ -811,6 +853,9 @@ func (m *Manager) spawn(ctx context.Context, ext *Extension) error {
 	if _, err := stdin.Write(ack); err != nil {
 		return fmt.Errorf("send hello_ack (stderr log: %s): %w", logPath, err)
 	}
+	ext.mu.Lock()
+	ext.requestHandshake = true
+	ext.mu.Unlock()
 
 	cleanup = false
 
@@ -894,6 +939,11 @@ func (m *Manager) assumeReadyAfterIdle(ext *Extension) {
 func (m *Manager) readLoop(ext *Extension, scanner *bufio.Scanner) {
 	defer func() {
 		ext.mu.Lock()
+		ext.requestClosed = true
+		for id, ch := range ext.pendingTransform {
+			ch <- extproto.RequestTransformResponseFromExt{Error: "extension disconnected"}
+			delete(ext.pendingTransform, id)
+		}
 		for _, cancel := range ext.inboundCalls {
 			cancel()
 		}
@@ -922,6 +972,9 @@ func (m *Manager) readLoop(ext *Extension, scanner *bufio.Scanner) {
 
 	for scanner.Scan() {
 		line := scanner.Bytes()
+		if !ext.requestTransform && len(line) >= 4*1024*1024 {
+			break
+		}
 		ext.mu.Lock()
 		ext.lastFrameTime = time.Now()
 		ext.mu.Unlock()
@@ -1002,12 +1055,14 @@ func (m *Manager) readLoop(ext *Extension, scanner *bufio.Scanner) {
 				}
 				for _, ev := range sub.Intercept {
 					switch ev {
-					case "tool_call", "turn_start", "assistant_message", "before_agent_start":
+					case "tool_call", "turn_start", "assistant_message", "before_agent_start", "before_request":
 						ext.interceptSubs[ev] = struct{}{}
 					}
 				}
 				ext.mu.Unlock()
 			}
+		case "request_transform_response":
+			m.receiveRequestTransform(ext, line)
 		case "event_intercept_response":
 			var er extproto.EventInterceptResponseFromExt
 			if err := json.Unmarshal(line, &er); err == nil {
@@ -1039,7 +1094,13 @@ func (m *Manager) readLoop(ext *Extension, scanner *bufio.Scanner) {
 					if req.ParentID != "" && found {
 						base = parent.ctx
 					}
-					ctx, cancel := context.WithTimeout(base, 60*time.Second)
+					var ctx context.Context
+					var cancel context.CancelFunc
+					if m.durableToolCalls.Load() && found && req.ParentID != "" {
+						ctx, cancel = context.WithCancel(core.WithNestedToolTimeout(base, 60*time.Second))
+					} else {
+						ctx, cancel = context.WithTimeout(base, 60*time.Second)
+					}
 					ext.inboundCalls[req.ID] = cancel
 					go m.handleCallTool(ctx, ext, req, cancel, found, activeOutbound, parent.chain)
 				}
@@ -1071,7 +1132,13 @@ func (m *Manager) readLoop(ext *Extension, scanner *bufio.Scanner) {
 		case "notify":
 			var n extproto.NotifyFromExt
 			if err := json.Unmarshal(line, &n); err == nil {
-				m.hooks.Notify(ext.Manifest.Name, n.Level, n.Message)
+				if startup, ok := m.hooks.(interface {
+					NotifyStartup(string, string, string)
+				}); n.Startup && ok {
+					startup.NotifyStartup(ext.Manifest.Name, n.Level, n.Message)
+				} else {
+					m.hooks.Notify(ext.Manifest.Name, n.Level, n.Message)
+				}
 			}
 		case "clear_notes":
 			m.hooks.ClearNotes(ext.Manifest.Name)
@@ -1234,6 +1301,11 @@ func (m *Manager) Commands() []CommandInfo {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var out []CommandInfo
+	for _, name := range builtinNames(m.builtins) {
+		if _, exists := m.ext[name]; !exists {
+			out = append(out, CommandInfo{Extension: name, Name: name, Description: builtinDescription(name), Builtin: true})
+		}
+	}
 	for _, ext := range m.ext {
 		for _, c := range ext.commands {
 			registration, ok := m.commandIndex[strings.ToLower(c.Name)]
@@ -1250,12 +1322,13 @@ func (m *Manager) Commands() []CommandInfo {
 	return out
 }
 
-// CommandInfo is one extension-registered slash command, surfaced to
+// CommandInfo is one host-registered slash command, surfaced to
 // the rest of zot for display purposes.
 type CommandInfo struct {
 	Extension   string
 	Name        string
 	Description string
+	Builtin     bool // in-process commands belong with the main commands
 }
 
 // ToolInfo is one extension-registered tool. Used by the agent's
@@ -1282,6 +1355,21 @@ func (m *Manager) Tools() []ToolInfo {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var out []ToolInfo
+	for _, owner := range builtinNames(m.builtins) {
+		if _, exists := m.ext[owner]; exists {
+			continue
+		}
+		for _, tool := range m.builtins[owner].Tools() {
+			if _, exists := m.toolIndex[tool.Name()]; exists {
+				continue
+			}
+			info := ToolInfo{Extension: owner, Name: tool.Name(), Description: tool.Description(), Schema: tool.Schema()}
+			if deferred, ok := tool.(interface{ Deferred() bool }); ok {
+				info.Deferred = deferred.Deferred()
+			}
+			out = append(out, info)
+		}
+	}
 	for _, ext := range m.ext {
 		for _, t := range ext.tools {
 			out = append(out, ToolInfo{
@@ -1305,6 +1393,9 @@ func (m *Manager) Tools() []ToolInfo {
 
 // HasTool reports whether name is registered by any extension.
 func (m *Manager) HasTool(name string) bool {
+	if m.builtinTool(name) != nil {
+		return true
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	_, ok := m.toolIndex[name]
@@ -1315,6 +1406,9 @@ func (m *Manager) HasTool(name string) bool {
 // the matching tool_result. Used by the core.Tool wrapper that the
 // agent registers per extension-defined tool.
 func (m *Manager) InvokeTool(ctx context.Context, name string, args json.RawMessage, timeout time.Duration) (extproto.ToolResultFromExt, error) {
+	if tool := m.builtinTool(name); tool != nil {
+		return invokeBuiltinTool(ctx, tool, args, timeout)
+	}
 	return m.invokeTool(ctx, name, args, timeout, false)
 }
 
@@ -1405,6 +1499,9 @@ func (m *Manager) invokeTool(ctx context.Context, name string, args json.RawMess
 
 // HasCommand reports whether name is registered by any extension.
 func (m *Manager) HasCommand(name string) bool {
+	if m.builtinCommand(strings.ToLower(name)) != nil {
+		return true
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	_, ok := m.commandIndex[strings.ToLower(name)]
@@ -1412,6 +1509,9 @@ func (m *Manager) HasCommand(name string) bool {
 }
 
 func (m *Manager) CommandOwner(name string) string {
+	if m.builtinCommand(strings.ToLower(name)) != nil {
+		return strings.ToLower(name)
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if registration, ok := m.commandIndex[strings.ToLower(name)]; ok && registration.ext != nil {
@@ -1425,6 +1525,9 @@ func (m *Manager) CommandOwner(name string) string {
 // extension's CommandResponse so the caller can act on the action
 // (prompt / insert / display).
 func (m *Manager) Invoke(ctx context.Context, name, args string, timeout time.Duration) (extproto.CommandResponseFromExt, error) {
+	if source := m.builtinCommand(strings.ToLower(name)); source != nil {
+		return m.invokeBuiltinCommand(ctx, strings.ToLower(name), args, source)
+	}
 	m.mu.RLock()
 	registration, ok := m.commandIndex[strings.ToLower(name)]
 	m.mu.RUnlock()
@@ -1484,6 +1587,22 @@ func (m *Manager) SendPanelKey(extName, panelID, key, text string) error {
 	return err
 }
 
+// SendPanelResize queues a viewport notification without waiting for the extension.
+func (m *Manager) SendPanelResize(extName string, size extproto.PanelResizeFromHost) error {
+	m.mu.RLock()
+	ext := m.ext[extName]
+	m.mu.RUnlock()
+	if ext == nil || !ext.panelResize {
+		return nil
+	}
+	size.Type = "panel_resize"
+	frame, err := extproto.Encode(size)
+	if err != nil {
+		return err
+	}
+	return ext.stdin.(*orderedPipe).enqueue(frame, nil)
+}
+
 func (m *Manager) SendPanelClose(extName, panelID string) error {
 	m.mu.RLock()
 	ext, ok := m.ext[extName]
@@ -1504,6 +1623,7 @@ func (m *Manager) Stop(gracePeriod time.Duration) {
 		exts = append(exts, e)
 	}
 	m.mu.RUnlock()
+	m.stopBuiltins()
 	stopExtensions(exts, gracePeriod)
 }
 
@@ -1551,6 +1671,20 @@ func stopExtensions(exts []*Extension, gracePeriod time.Duration) {
 			_ = ext.logFile.Close()
 		}
 	}
+}
+
+// ReadOnlyRoots returns the directories of selected, enabled extensions.
+// This includes bundles with no subprocess or registered tools.
+func (m *Manager) ReadOnlyRoots() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var roots []string
+	for _, ext := range m.extOrder {
+		if ext.Manifest.IsEnabled() {
+			roots = append(roots, ext.Dir)
+		}
+	}
+	return roots
 }
 
 // All returns every extension currently tracked, enabled or not.

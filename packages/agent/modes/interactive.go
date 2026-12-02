@@ -7,13 +7,16 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/patriceckhart/zot/packages/agent/extensions"
 	"github.com/patriceckhart/zot/packages/agent/extproto"
+	keymapcfg "github.com/patriceckhart/zot/packages/agent/keymap"
 	"github.com/patriceckhart/zot/packages/agent/modes/telegram"
 	"github.com/patriceckhart/zot/packages/agent/skills"
 	"github.com/patriceckhart/zot/packages/agent/swarm"
@@ -26,17 +29,19 @@ import (
 
 // InteractiveConfig configures the interactive loop.
 type InteractiveConfig struct {
-	Terminal     tui.Terminal
-	Theme        tui.Theme
-	Model        string
-	Provider     string
-	AuthMethod   string // "apikey" | "oauth" — used to tag cost as (sub) in status bar
-	BaseURL      string
-	Reasoning    string
-	SystemPrompt string
-	Tools        core.Registry
-	MaxSteps     int
-	CWD          string
+	Terminal            tui.Terminal
+	Theme               tui.Theme
+	Model               string
+	Provider            string
+	AuthMethod          string // "apikey" | "oauth" — used to tag cost as (sub) in status bar
+	BaseURL             string
+	Reasoning           string
+	SystemPrompt        string
+	Tools               core.Registry
+	MaxSteps            int
+	CWD                 string
+	Shell               []string // optional argv prefix for shell escapes
+	ShellTimeoutSeconds int
 
 	// Startup resource fields are loaded inputs available to list before the
 	// transcript. They are never sent to the provider or persisted by the view.
@@ -53,6 +58,9 @@ type InteractiveConfig struct {
 	// ShowInstructionsAtStartup controls whether startup resources are visible.
 	// nil means the default, off.
 	ShowInstructionsAtStartup *bool
+
+	// ShowReasoning displays live and saved readable reasoning tails.
+	ShowReasoning bool
 
 	// InlineImagesEnabled overrides terminal image rendering. nil means
 	// auto-detect and render when supported; false disables; true uses
@@ -129,7 +137,8 @@ type InteractiveConfig struct {
 	ChatTimestampDate            string
 
 	// TUIInputStyle controls the main input rendering: plain or lines.
-	TUIInputStyle      string
+	TUIInputStyle string
+	// Deprecated: ignored to preserve native terminal scrolling and selection.
 	TUIClickToPosition bool
 
 	// TUIStatusPosition controls whether the status block renders above
@@ -145,9 +154,13 @@ type InteractiveConfig struct {
 	// forwards Command/Super keypresses, but Ctrl is the displayed chord.
 	QuickModelShortcuts []QuickModelShortcut
 
-	// Keymap maps configured key chords to slash commands. It is copied from
-	// config.json by the CLI and is only active in the main interactive input.
+	// Keymap provides legacy slash-command bindings for Go callers.
+	// Commands are only active in the main interactive input.
 	Keymap map[string]string
+
+	// KeyBindings supports contextual actions as well as slash commands.
+	// Entries take precedence over legacy Keymap entries with the same name.
+	KeyBindings keymapcfg.Map
 
 	// ExtensionThemes returns themes bundled with loaded extensions.
 	ExtensionThemes func() []tui.ThemeOption
@@ -207,6 +220,9 @@ type InteractiveConfig struct {
 	// the concrete provider/model in use.
 	BuildAgent func() (*core.Agent, string, string, error)
 
+	// BuildAgentAfterLogin initializes an empty session using the login provider.
+	BuildAgentAfterLogin func(loggedInProvider string) (*core.Agent, string, string, error)
+
 	// SetKimiCLIFallbackDisabled controls whether zot may fall back to
 	// the official Kimi Code CLI token when zot has no stored Kimi token.
 	SetKimiCLIFallbackDisabled func(disabled bool) error
@@ -229,6 +245,11 @@ type InteractiveConfig struct {
 	// currently have credentials. Used by /model to filter the
 	// picker to only show reachable models.
 	LoggedInProviders func() []string
+
+	// ModelCatalog supplies models visible in pickers. Nil uses the full catalog.
+	ModelCatalog func() []provider.Model
+	// CheckProviderEnabled rejects disabled providers before model switching.
+	CheckProviderEnabled func(string) error
 
 	// ZotHome is zot's global state directory, used by authentication,
 	// themes, extensions, and other shared configuration.
@@ -280,6 +301,11 @@ type InteractiveConfig struct {
 	// no session is open.
 	CurrentSessionPath func() string
 
+	// CurrentSessionIdentity returns the persisted session ID and optional alias.
+	// It must reflect session switches and return empty values with --no-session.
+	// Like CurrentSessionPath, it must not call back into Interactive.
+	CurrentSessionIdentity func() (id, alias string)
+
 	// FlushSession writes any in-memory agent messages to the
 	// session file that haven't been persisted yet. Called by
 	// /session export right before reading the file so the
@@ -325,13 +351,13 @@ type InteractiveConfig struct {
 	PreloadPinnedSkills bool
 
 	// ChangelogChan, if non-nil, delivers release-notes for the
-	// current binary version once at startup. Interactive opens a
-	// dismissible overlay when the channel produces a non-empty
-	// body. Receiver fires at most once.
+	// current binary version once at startup. Interactive places them
+	// below the welcome banner without taking keyboard focus.
+	// Receiver fires at most once.
 	ChangelogChan <-chan ChangelogPayload
 
-	// OnChangelogDismiss, if non-nil, is called once the user
-	// closes the changelog overlay. The cli wires this to a
+	// OnChangelogDismiss, if non-nil, is called once release notes are
+	// placed in the startup section. The cli wires this to a
 	// MarkChangelogShown call so the same version doesn't show
 	// again on the next launch.
 	OnChangelogDismiss func()
@@ -393,6 +419,8 @@ type chatCacheKey struct {
 	statusErr             string
 	help                  string
 	extNotes              string
+	startupNotes          string
+	startupChangelog      ChangelogPayload
 	reloadErrors          string
 	updateAvailable       bool
 	updateCurrent         string
@@ -404,6 +432,7 @@ type chatCacheKey struct {
 	chatTimestamps        bool
 	chatTimestampInterval int
 	chatTimestampDate     string
+	showReasoning         bool
 }
 
 // QuickModelShortcut is one configured quick model switch slot.
@@ -440,16 +469,14 @@ type autoCompactThresholdSettingsStore interface {
 }
 
 type Interactive struct {
-	cfg            InteractiveConfig
-	view           *tui.View
-	ed             *tui.Editor
-	rend           *tui.Renderer
-	inputMouseTop  int
-	inputMouseLeft int
-	inputMouseRows int
+	cfg  InteractiveConfig
+	view *tui.View
+	ed   *tui.Editor
+	rend *tui.Renderer
 
 	mu        sync.Mutex
 	agent     *core.Agent
+	reasoning tui.ReasoningPreview
 	streaming strings.Builder // what's currently painted on screen
 	streamOn  bool
 
@@ -551,6 +578,13 @@ type Interactive struct {
 	// condense pass from a regular assistant turn.
 	autoCompacting bool
 
+	// Display-only count for the current input. The initial user_message
+	// must preserve compactions performed before sending that input.
+	compactionsSinceInput         int
+	compactionFallbacksSinceInput int
+	failedCompactionsSinceInput   int
+	awaitingInitialUserMessage    bool
+
 	// updateInfo is the result of the async update check. Zero value
 	// while the check hasn't completed or nothing is available.
 	updateInfo UpdateInfo
@@ -558,13 +592,13 @@ type Interactive struct {
 	dialog            *loginDialog
 	modelDialog       *modelDialog
 	llamaDialog       *llamaDialog
+	mcpDialog         *mcpManagerDialog
 	rescueDialog      *rescueDialog
 	sessionDialog     *sessionDialog
 	swarmDialog       *swarmDialog
 	jumpDialog        *jumpDialog
 	btwDialog         *btwDialog
 	skillsDialog      *skillsDialog
-	changelogDialog   *changelogDialog
 	confirmDialog     *confirmDialog
 	logoutDialog      *logoutDialog
 	telegramDialog    *telegramDialog
@@ -587,14 +621,11 @@ type Interactive struct {
 	pinnedSkillsPending bool
 	pinnedSkills        []*skills.Skill
 
-	// swarmWatch tracks auto-swarm sub-agents the main agent spawned
-	// via swarm_spawn. Each entry holds the agent + the task text;
-	// a per-entry goroutine waits on the agent's terminal state. When
-	// every tracked entry has finished, the watcher flushes a single
-	// summary turn into the main chat (queued if the main agent is
-	// busy, run immediately if idle).
-	swarmWatchMu sync.Mutex
-	swarmWatch   []*swarmWatchEntry
+	// swarmWatch tracks delegated initial tasks. Each task reports independently
+	// on prompt completion or daemon exit, queued if the main agent is busy.
+	swarmWatchMu      sync.Mutex
+	swarmWatch        []*swarmWatchEntry
+	swarmToolsEnabled atomic.Bool
 
 	// pendingFork is true when the user ran /session fork: the next
 	// jump-picker selection should branch off that message instead
@@ -637,6 +668,11 @@ type Interactive struct {
 	// Notify / Display. They live above the editor (just below the
 	// transcript) until cleared by /clear or another reset.
 	extNotes []string
+
+	// Startup notes stay above the conversation, including late explicit notes.
+	startupNotes     []string
+	startupComplete  bool
+	startupChangelog ChangelogPayload
 
 	// reloadErrors are host-only resource discovery and reload failures. They
 	// stay in the scrolling chat until /clear without entering the transcript.
@@ -746,13 +782,13 @@ func NewInteractive(cfg InteractiveConfig) *Interactive {
 		dialog:            newLoginDialog(),
 		modelDialog:       newModelDialog(),
 		llamaDialog:       newLlamaDialog(),
+		mcpDialog:         newMCPManagerDialog(),
 		rescueDialog:      newRescueDialog(),
 		sessionDialog:     newSessionDialog(),
 		swarmDialog:       newSwarmDialog(),
 		jumpDialog:        newJumpDialog(),
 		btwDialog:         newBtwDialog(),
 		skillsDialog:      newSkillsDialog(),
-		changelogDialog:   newChangelogDialog(),
 		confirmDialog:     newConfirmDialog(),
 		logoutDialog:      newLogoutDialog(),
 		telegramDialog:    newTelegramDialog(),
@@ -768,9 +804,15 @@ func NewInteractive(cfg InteractiveConfig) *Interactive {
 		inputHistoryIndex: -1,
 		reloadErrors:      append([]string(nil), cfg.StartupExtensionErrors...),
 	}
+	i.modelDialog.catalog = cfg.ModelCatalog
+	i.rescueDialog.catalog = cfg.ModelCatalog
 	i.SetPinnedSkillsPending(cfg.PreloadPinnedSkills)
 	var keymapIssues []string
-	i.keymap, keymapIssues = compileKeymap(cfg.Keymap)
+	bindings := keymapcfg.Commands(cfg.Keymap)
+	for chord, binding := range cfg.KeyBindings {
+		bindings[chord] = binding
+	}
+	i.keymap, keymapIssues = compileKeyBindings(bindings)
 	i.reloadErrors = append(i.reloadErrors, keymapIssues...)
 	i.fileSuggest.SetRecursive(cfg.RecursiveFileSuggest != nil && *cfg.RecursiveFileSuggest)
 	i.suggest.SetFuzzySkills(cfg.FuzzySkillSuggest != nil && *cfg.FuzzySkillSuggest)
@@ -782,6 +824,7 @@ func NewInteractive(cfg InteractiveConfig) *Interactive {
 	}
 	if cfg.Agent != nil {
 		i.agent = cfg.Agent
+		i.agent.SetStreamReasoning(cfg.ShowReasoning)
 		i.view.Messages = cfg.Agent.Messages()
 		i.cumUsage = cfg.Agent.Cost()
 		// Rehydrate the "context used" gauge from the last persisted
@@ -819,10 +862,9 @@ func (i *Interactive) Run(ctx context.Context) error {
 		}
 	}()
 
-	// Mouse reporting is opt-in because it intercepts native selection.
-	if i.cfg.TUIClickToPosition {
-		_, _ = term.Write([]byte(tui.SeqMouseOn))
-	}
+	// Always leave scrolling and selection to the terminal, including when
+	// an older configuration still enables click-to-position.
+	_, _ = term.Write([]byte(tui.SeqMouseOff))
 	// Keep the live log on the terminal's main screen. Only explicit
 	// history browsing uses the alternate screen. The renderer emits
 	// chat as normal terminal flow/scrollback and redraws only the live
@@ -841,7 +883,6 @@ func (i *Interactive) Run(ctx context.Context) error {
 	// still be able to review the session after closing zot.
 	defer term.Write([]byte(tui.SeqMouseOff + tui.SeqResetScrollRegion + tui.SeqDeleteKittyImages + tui.SeqEnhancedKeyboardOff + tui.SeqBracketedPasteOff + tui.ResetCursorColor() + tui.ResetCursorShape() + tui.SeqClearScreenNoHome + tui.SeqShowCursor))
 	defer i.rend.CloseHistory()
-	defer i.clearMouseSelection()
 	defer i.startProgramStatus()()
 	i.applyInputCursorColor()
 
@@ -1040,8 +1081,7 @@ func (i *Interactive) Run(ctx context.Context) error {
 			updates = nil // single-shot; subsequent iterations skip this case
 		case cl, ok := <-changelog:
 			if ok && cl.Body != "" {
-				i.changelogDialog.Open(cl.Version, cl.URL, cl.Body)
-				i.invalidate()
+				i.showStartupChangelog(cl)
 			}
 			changelog = nil // single-shot
 		case <-i.dirty:
@@ -1070,7 +1110,7 @@ func (i *Interactive) Run(ctx context.Context) error {
 			// of its inline editors (spawn task or prompt composer)
 			// is active so the cursor blink in those editors works
 			// the same way it does inside btw.
-			if i.busy || i.btwDialog.Loading() || i.swarmDialog.NeedsTickRefresh() {
+			if i.busy || i.btwDialog.Loading() || i.swarmDialog.NeedsTickRefresh() || i.mcpDialog.NeedsTickRefresh() {
 				requestRedraw()
 			}
 		}
@@ -1111,7 +1151,7 @@ func (i *Interactive) chatCacheKeyLocked(cols int) (chatCacheKey, bool) {
 	if i.agent != nil {
 		rev = i.agent.Revision()
 	}
-	showVer := len(i.view.Messages) == 0 && !i.streamOn && len(i.toolOrder) == 0 && !i.welcomeStart.IsZero() && time.Since(i.welcomeStart) < welcomeVersionDuration
+	showVer := !i.welcomeStart.IsZero() && time.Since(i.welcomeStart) < welcomeVersionDuration
 	return chatCacheKey{
 		cols:                  cols,
 		agentRev:              rev,
@@ -1119,6 +1159,8 @@ func (i *Interactive) chatCacheKeyLocked(cols int) (chatCacheKey, bool) {
 		statusErr:             i.statusErr,
 		help:                  strings.Join(i.helpBlock, "\n"),
 		extNotes:              strings.Join(i.extNotes, "\n"),
+		startupNotes:          strings.Join(i.startupNotes, "\n"),
+		startupChangelog:      i.startupChangelog,
 		reloadErrors:          strings.Join(i.reloadErrors, "\n"),
 		updateAvailable:       i.updateInfo.Available,
 		updateCurrent:         i.updateInfo.Current,
@@ -1127,6 +1169,7 @@ func (i *Interactive) chatCacheKeyLocked(cols int) (chatCacheKey, bool) {
 		welcomeShowVer:        showVer,
 		expandAll:             i.view.ExpandAll,
 		tailLimit:             i.view.TailLimit,
+		showReasoning:         i.cfg.ShowReasoning,
 		chatTimestamps:        i.view.ChatTimestamps,
 		chatTimestampDate:     i.view.ChatTimestampDate,
 		chatTimestampInterval: tui.ChatTimestampInterval(i.view.ChatTimestampIntervalMinutes),
@@ -1156,6 +1199,8 @@ func (i *Interactive) buildChatLocked(cols int) []string {
 	if i.streamFlushPending && len(i.view.Messages) > 0 {
 		i.view.Messages = i.view.Messages[:len(i.view.Messages)-1]
 	}
+	i.view.ShowReasoning = i.cfg.ShowReasoning
+	i.view.Reasoning = i.reasoning.String()
 	i.view.Streaming = i.streaming.String()
 	i.view.StreamingActive = i.streamOn
 	// Guard against the narrow race where EvAssistantMessage has
@@ -1207,25 +1252,6 @@ func (i *Interactive) buildChatLocked(cols int) []string {
 	i.liveBlock = nil
 	chat := i.view.Build(cols)
 
-	// Welcome banner: shown at the top of the chat area when there is
-	// no transcript yet. Disappears after the first message is sent.
-	// The version suffix is shown for welcomeVersionDuration after
-	// startup, then drops off automatically.
-	if len(i.view.Messages) == 0 && !i.streamOn && len(i.toolOrder) == 0 {
-		showVer := !i.welcomeStart.IsZero() && time.Since(i.welcomeStart) < welcomeVersionDuration
-		chat = append(welcomeBanner(i.cfg.Theme, i.cfg.Version, showVer), chat...)
-	}
-
-	// Update-available banner: prepended above everything else so it's
-	// the first thing the user sees when opening a new zot session.
-	// Once rendered, it stays until the user updates to a newer
-	// version — we don't persist a "dismissed" flag because this is
-	// cheap and re-showing it is how most users remember to update.
-	if i.updateInfo.Available {
-		banner := renderUpdateBanner(i.cfg.Theme, i.updateInfo, cols)
-		chat = append(banner, chat...)
-	}
-
 	// /help block: appended to the transcript so it appears at the
 	// bottom of the chat area (right above the status bar / editor).
 	// Prepending it would push long conversations off the top of the
@@ -1263,8 +1289,9 @@ func (i *Interactive) buildChatLocked(cols int) []string {
 		chat = append(chat, "")
 	}
 
-	// Reload failures remain in the scrolling chat until /clear. They are
-	// host-only display state, not provider messages or persisted context.
+	// Discovery and reload failures remain above the conversation until
+	// /clear. Appending them would hide replies when diagnostics fill the
+	// viewport. They are display state, not persisted or provider context.
 	// While the latest failure is still the temporary status error, hide its
 	// stored copy to avoid painting the same message twice.
 	reloadErrors := i.reloadErrors
@@ -1272,9 +1299,13 @@ func (i *Interactive) buildChatLocked(cols int) []string {
 		reloadErrors = reloadErrors[:n-1]
 	}
 	if len(reloadErrors) > 0 {
-		chat = append(chat, renderReloadErrors(i.cfg.Theme, reloadErrors, cols)...)
-		chat = append(chat, "")
+		diagnostics := renderReloadErrors(i.cfg.Theme, reloadErrors, cols)
+		chat = append(append(diagnostics, ""), chat...)
 	}
+
+	// Startup information always precedes the conversation, even when it
+	// arrives after the first prompt. Runtime notes remain near the editor.
+	chat = append(i.startupBlockLocked(cols), chat...)
 
 	// Strip trailing blank rows so the chat content sits flush
 	// against the new "blank above status bar" row added by the
@@ -1311,7 +1342,7 @@ func (i *Interactive) timelineData() timelineData {
 // timelineDataLocked snapshots the current provider-neutral context for the
 // read-only timeline. The caller must hold i.mu.
 func (i *Interactive) timelineDataLocked() timelineData {
-	data := timelineData{ContextUsed: i.lastCtxInput}
+	data := timelineData{ContextUsed: i.lastCtxInput, Session: i.currentSessionIdentity()}
 	if model, err := provider.FindModel(i.cfg.Provider, i.cfg.Model); err == nil {
 		data.ContextMax = model.ContextWindow
 	}
@@ -1330,6 +1361,14 @@ func (i *Interactive) chatPage() int {
 		p = 4
 	}
 	return p
+}
+
+func (i *Interactive) scrollPage(k tui.Key) {
+	delta := i.chatPage()
+	if k.Kind == tui.KeyPageDown {
+		delta = -delta
+	}
+	i.scrollBy(delta)
 }
 
 // scrollBy adjusts the scroll offset. Positive = up (into history).
@@ -1404,15 +1443,16 @@ func (i *Interactive) redraw() {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	i.syncProgramStatusLocked()
-	if i.rend.MouseSelectionActive() {
-		return
-	}
-
-	cols, _ := i.cfg.Terminal.Size()
+	cols, rows := i.cfg.Terminal.Size()
+	i.reportExtPanelSizeLocked(cols, rows)
 	chat := i.cachedChatLocked(cols)
 
 	// Dialogs (login or model picker) render between chat and the editor.
 	var dialog []string
+	mcpVisible := false
+	btwVisible := false
+	var sideChat []string
+	btwCursorRow, btwCursorCol := -1, -1
 	switch {
 	case i.dialog.Active():
 		dialog = i.dialog.Render(i.cfg.Theme, cols)
@@ -1420,6 +1460,9 @@ func (i *Interactive) redraw() {
 		dialog = i.modelDialog.Render(i.cfg.Theme, cols)
 	case i.llamaDialog.Active():
 		dialog = i.llamaDialog.Render(i.cfg.Theme, cols)
+	case i.mcpDialog.Active():
+		mcpVisible = true
+		dialog = i.mcpDialog.Render(i.cfg.Theme, cols)
 	case i.rescueDialog.Active():
 		dialog = i.rescueDialog.Render(i.cfg.Theme, cols)
 	case i.sessionDialog.Active():
@@ -1445,16 +1488,14 @@ func (i *Interactive) redraw() {
 			// Keep the side-chat transcript and its live tool preview visible
 			// above confirmation, matching how the main transcript remains
 			// visible while --no-yolo waits for a decision.
-			dialog = renderBtwConfirmation(i.cfg.Theme, cols, i.btwDialog, i.confirmDialog)
+			btwVisible = true
 		} else {
 			dialog = i.confirmDialog.Render(i.cfg.Theme, cols)
 		}
 	case i.btwDialog.Active():
-		dialog = i.btwDialog.Render(i.cfg.Theme, cols)
+		btwVisible = true
 	case i.skillsDialog.Active():
 		dialog = i.skillsDialog.Render(i.cfg.Theme, cols)
-	case i.changelogDialog.Active():
-		dialog = i.changelogDialog.Render(i.cfg.Theme, cols)
 	case i.logoutDialog.Active():
 		dialog = i.logoutDialog.Render(i.cfg.Theme, cols)
 	case i.telegramDialog.Active():
@@ -1476,9 +1517,20 @@ func (i *Interactive) redraw() {
 		i.settingsDialog.MaxRows = avail
 		dialog = i.settingsDialog.Render(i.cfg.Theme, cols)
 	case i.sessionOpsDialog.Active():
-		dialog = i.sessionOpsDialog.Render(i.cfg.Theme, cols)
+		dialog = i.sessionOpsDialog.Render(i.cfg.Theme, cols, i.currentSessionIdentity())
 	case i.sessionTreeDialog.Active():
 		dialog = i.sessionTreeDialog.Render(i.cfg.Theme, cols)
+	}
+	if btwVisible {
+		sideChat, dialog, btwCursorRow, btwCursorCol = i.btwDialog.RenderFlow(i.cfg.Theme, cols)
+		// Do not append into the cached main transcript's backing array.
+		flow := append([]string(nil), chat...)
+		flow = append(flow, "")
+		chat = append(flow, sideChat...)
+		if i.confirmDialog.Active() {
+			dialog = append(dialog, "")
+			dialog = append(dialog, padDialogFrame(i.confirmDialog.Render(i.cfg.Theme, cols))...)
+		}
 	}
 	if len(dialog) > 0 {
 		dialog = padDialogFrame(dialog)
@@ -1494,17 +1546,17 @@ func (i *Interactive) redraw() {
 		catalog := i.cfg.Extensions.Commands()
 		extra := make([]slashCommand, 0, len(catalog))
 		for _, c := range catalog {
-			// The popup renders extension commands under a dedicated
-			// "── extensions ───" divider, so the description doesn't
-			// need to repeat the source. If the description is empty,
-			// fall back to the extension name so the row isn't blank.
+			// Source metadata keeps dynamic built-ins in the main group
+			// and subprocess commands under the extensions divider.
+			// Fall back to the source name if the description is empty.
 			desc := c.Description
 			if strings.TrimSpace(desc) == "" {
 				desc = "(" + c.Extension + ")"
 			}
 			extra = append(extra, slashCommand{
-				Name: "/" + c.Name,
-				Desc: desc,
+				Name:    "/" + c.Name,
+				Desc:    desc,
+				Builtin: c.Builtin,
 			})
 		}
 		i.suggest.SetExtra(extra)
@@ -1589,23 +1641,26 @@ func (i *Interactive) redraw() {
 		statusBusyPrefix = busyPrefix
 	}
 	statusLines := tui.StatusBar(tui.StatusBarParams{
-		Theme:          i.cfg.Theme,
-		Provider:       i.cfg.Provider,
-		Model:          i.cfg.Model,
-		Reasoning:      i.cfg.Reasoning,
-		Busy:           i.busy,
-		BusyPrefix:     statusBusyPrefix,
-		CWD:            i.cfg.CWD,
-		Locked:         i.cfg.Sandbox.Locked(),
-		NoYolo:         i.cfg.NoYolo,
-		Usage:          i.cumUsage,
-		Subscription:   i.cfg.AuthMethod == "oauth",
-		ContextUsed:    i.lastCtxInput,
-		ContextMax:     ctxMax,
-		AutoCompacting: i.autoCompacting,
-		Telegram:       i.telegramBridge != nil && i.telegramBridge.Active(),
-		Execution:      i.executionTag(),
-		Cols:           cols,
+		Theme:               i.cfg.Theme,
+		Provider:            i.cfg.Provider,
+		Model:               i.cfg.Model,
+		Reasoning:           i.cfg.Reasoning,
+		Busy:                i.busy,
+		BusyPrefix:          statusBusyPrefix,
+		CWD:                 i.cfg.CWD,
+		Locked:              i.cfg.Sandbox.Locked(),
+		NoYolo:              i.cfg.NoYolo,
+		Usage:               i.cumUsage,
+		Subscription:        i.cfg.AuthMethod == "oauth",
+		ContextUsed:         i.lastCtxInput,
+		ContextMax:          ctxMax,
+		AutoCompacting:      i.autoCompacting,
+		Compactions:         i.compactionsSinceInput,
+		CompactionFallbacks: i.compactionFallbacksSinceInput,
+		FailedCompactions:   i.failedCompactionsSinceInput,
+		Telegram:            i.telegramBridge != nil && i.telegramBridge.Active(),
+		Execution:           i.executionTag(),
+		Cols:                cols,
 	})
 	inputStyle := tui.NormalizeInputStyle(i.cfg.TUIInputStyle)
 	if inputStyle == tui.InputStyleLines || inputStyle == tui.InputStyleBlock {
@@ -1614,7 +1669,6 @@ func (i *Interactive) redraw() {
 		i.ed.Prompt = i.cfg.Theme.AccentBar(i.cfg.Theme.Accent)
 	}
 	edLines, curR, curC := i.ed.Render(cols)
-	inputRows := len(edLines)
 	var workingLines []string
 	if busyPrefix != "" && !workingWithStatus {
 		workingLines = []string{"  " + busyPrefix}
@@ -1719,7 +1773,15 @@ func (i *Interactive) redraw() {
 		}
 	}
 
-	_, rows := i.cfg.Terminal.Size()
+	if mcpVisible {
+		// Leave a row for the renderer's bottom margin. Measure the actual
+		// editor, status, and queue rather than assuming a fixed height.
+		budget := rows - (len(bottom) - len(dialog)) - 1
+		fitted := i.mcpDialog.fitAuthRows(i.cfg.Theme, cols, budget, dialog)
+		reflowed := append([]string(nil), bottom[:1]...)
+		reflowed = append(reflowed, fitted...)
+		bottom = append(reflowed, bottom[1+len(dialog):]...)
+	}
 	if i.skillsDialog.Active() && i.skillsDialog.viewing != nil {
 		// Reflow after the editor, status, and queue are known so the
 		// scrollable skill content fits above them even on short terminals.
@@ -1729,6 +1791,17 @@ func (i *Interactive) redraw() {
 		reflowed = append(reflowed, bottom[:1]...)
 		reflowed = append(reflowed, fitted...)
 		bottom = append(reflowed, bottom[1+len(dialog):]...)
+	}
+	if len(dialog) == 0 && inputStartRow >= 0 {
+		budget := min(12, rows/3, rows-len(bottom)-3)
+		previews := clipboardImagePreviews(i.view, currentInput, i.clipboardImages, cols, budget)
+		if len(previews) > 0 {
+			withPreviews := make([]string, 0, len(bottom)+len(previews))
+			withPreviews = append(withPreviews, bottom[:inputStartRow]...)
+			withPreviews = append(withPreviews, previews...)
+			bottom = append(withPreviews, bottom[inputStartRow:]...)
+			inputStartRow += len(previews)
+		}
 	}
 	chatRows := rows - len(bottom)
 	if chatRows < 1 {
@@ -1792,6 +1865,11 @@ func (i *Interactive) redraw() {
 		chat = i.cachedChatLocked(cols)
 		for len(chat) > 0 && strings.TrimSpace(chat[len(chat)-1]) == "" {
 			chat = chat[:len(chat)-1]
+		}
+		if btwVisible {
+			flow := append([]string(nil), chat...)
+			flow = append(flow, "")
+			chat = append(flow, sideChat...)
 		}
 		// Newly-revealed rows are older messages prepended at the top.
 		// scrollOffset counts rows from the bottom, so to keep the
@@ -1889,16 +1967,23 @@ func (i *Interactive) redraw() {
 	}
 	cursorRow := inputStartRow + inputCursorOffset + curR
 	cursorCol := curC + inputCursorColOffset
-	if i.btwDialog.Active() {
-		if r, c := i.btwDialog.CursorPos(cols); r >= 0 {
-			cursorRow = dialogLead + r
-			cursorCol = c
-		}
+	if btwVisible && btwCursorRow >= 0 {
+		cursorRow = dialogLead + btwCursorRow
+		cursorCol = btwCursorCol
 	}
 	if i.dialog.Active() {
 		if r, c := i.dialog.CursorPos(cols); r >= 0 {
 			cursorRow = dialogLead + r
 			cursorCol = c
+		}
+	}
+	if i.mcpDialog.Active() {
+		if r, c := i.mcpDialog.CursorPos(); r >= 0 {
+			cursorRow = dialogLead + r
+			cursorCol = c
+		} else {
+			cursorRow = -1
+			cursorCol = 0
 		}
 	}
 	if i.llamaDialog.Active() {
@@ -1943,12 +2028,6 @@ func (i *Interactive) redraw() {
 		i.rend.DrawHistory(visibleChat, bottom, cursorRow, cursorCol)
 	} else {
 		i.rend.DrawLog(chat, bottom, cursorRow, cursorCol)
-	}
-	i.inputMouseRows = 0
-	if inputStartRow >= 0 && !i.dialogOwnsInput() {
-		i.inputMouseTop = i.rend.BottomScreenRow(inputStartRow + inputCursorOffset)
-		i.inputMouseLeft = inputCursorColOffset
-		i.inputMouseRows = inputRows
 	}
 }
 
@@ -2212,13 +2291,13 @@ func (i *Interactive) confirmChildActive() bool {
 		i.dialog.Active() ||
 		i.modelDialog.Active() ||
 		i.llamaDialog.Active() ||
+		i.mcpDialog.Active() ||
 		i.rescueDialog.Active() ||
 		i.sessionDialog.Active() ||
 		i.swarmDialog.Active() ||
 		i.jumpDialog.Active() ||
 		i.btwDialog.Active() ||
 		i.skillsDialog.Active() ||
-		i.changelogDialog.Active() ||
 		i.logoutDialog.Active() ||
 		i.telegramDialog.Active() ||
 		i.settingsDialog.Active() ||
@@ -2235,13 +2314,13 @@ func (i *Interactive) dialogOwnsInput() bool {
 		i.dialog.Active() ||
 		i.modelDialog.Active() ||
 		i.llamaDialog.Active() ||
+		i.mcpDialog.Active() ||
 		i.rescueDialog.Active() ||
 		i.sessionDialog.Active() ||
 		i.swarmDialog.Active() ||
 		i.jumpDialog.Active() ||
 		i.btwDialog.Active() ||
 		i.skillsDialog.Active() ||
-		i.changelogDialog.Active() ||
 		i.logoutDialog.Active() ||
 		i.telegramDialog.Active() ||
 		i.settingsDialog.Active() ||
@@ -2300,6 +2379,18 @@ func (i *Interactive) handleKey(ctx context.Context, k tui.Key) (done bool) {
 		}
 	}
 
+	// Resolve configured navigation before neutralizing other chords.
+	// Extension panels retain their existing key protocol.
+	if i.dialogOwnsInput() && !i.extPanel.Active() {
+		if binding, ok := lookupKeyBinding(i.keymap, k); ok && binding.action != "" {
+			if i.navigationContextActive() {
+				k = navigationKey(i.keymap, k)
+			} else {
+				return false
+			}
+		}
+	}
+
 	// Ctrl and Super chords reach us as modified runes so the keymap can
 	// bind them on the main input. Dialogs key off bare letters ('r'
 	// renames, 'q' closes, digits answer confirmations) and must not see
@@ -2328,6 +2419,10 @@ func (i *Interactive) handleKey(ctx context.Context, k tui.Key) (done bool) {
 	// focus to the main editor without answering the pending request, so
 	// slash commands and the dialogs they open can run first.
 	if i.confirmDialog.Focused() {
+		if i.btwDialog.Active() && (k.Kind == tui.KeyPageUp || k.Kind == tui.KeyPageDown) {
+			i.scrollPage(k)
+			return false
+		}
 		if k.Kind == tui.KeyRune && k.Rune == '/' {
 			i.confirmDialog.Blur()
 			i.ed.Insert("/")
@@ -2369,6 +2464,9 @@ func (i *Interactive) handleKey(ctx context.Context, k tui.Key) (done bool) {
 		}
 		if act.StartAPIKey {
 			i.startAPIKeyFlow(act.Provider)
+		}
+		if act.APIKey != "" {
+			i.submitAPIKey(act.Provider, act.APIKey)
 		}
 		if act.StartOAuth {
 			i.startOAuthFlow(act.Provider)
@@ -2413,6 +2511,13 @@ func (i *Interactive) handleKey(ctx context.Context, k tui.Key) (done bool) {
 		i.invalidate()
 		return false
 	}
+	if i.mcpDialog.Active() {
+		if action := i.mcpDialog.HandleKey(k); action.Kind != mcpActionNone {
+			go i.runMCPAction(action)
+		}
+		i.invalidate()
+		return false
+	}
 	if i.rescueDialog.Active() {
 		if k.Kind == tui.KeyCtrlC {
 			i.rescueDialog.Close()
@@ -2420,7 +2525,9 @@ func (i *Interactive) handleKey(ctx context.Context, k tui.Key) (done bool) {
 			return false
 		}
 		act := i.rescueDialog.HandleKey(k)
-		if act.Select {
+		if act.Retry {
+			i.retryRescueTurn()
+		} else if act.Select {
 			i.applyRescueSelection(act.Provider, act.Model, act.Prompt)
 		}
 		i.invalidate()
@@ -2517,7 +2624,7 @@ func (i *Interactive) handleKey(ctx context.Context, k tui.Key) (done bool) {
 		}
 		act := i.sessionOpsDialog.HandleKey(k)
 		if act.Select {
-			i.doSessionOp(act.Action, "")
+			i.doSessionOp(ctx, act.Action, "")
 		}
 		i.invalidate()
 		return false
@@ -2592,14 +2699,20 @@ func (i *Interactive) handleKey(ctx context.Context, k tui.Key) (done bool) {
 	if i.btwDialog.Active() {
 		if k.Kind == tui.KeyCtrlC {
 			i.btwDialog.Close()
-			i.invalidate()
+			i.scrollToBottom()
 			return false
 		}
 		if k.Kind == tui.KeyCtrlO {
 			i.toggleBtwToolExpansion()
 			return false
 		}
-		i.btwDialog.HandleKey(k, i.invalidate)
+		if k.Kind == tui.KeyPageUp || k.Kind == tui.KeyPageDown {
+			i.scrollPage(k)
+			return false
+		}
+		if i.btwDialog.HandleKey(k, i.invalidate) {
+			i.scrollToBottom()
+		}
 		return false
 	}
 	if i.skillsDialog.Active() {
@@ -2610,17 +2723,6 @@ func (i *Interactive) handleKey(ctx context.Context, k tui.Key) (done bool) {
 		}
 		if !i.handleSkillPinKey(k) {
 			i.skillsDialog.HandleKey(k)
-		}
-		i.invalidate()
-		return false
-	}
-	if i.changelogDialog.Active() {
-		if closed := i.changelogDialog.HandleKey(k); closed {
-			// User dismissed; let the parent persist the
-			// LastChangelogShown marker via the close callback.
-			if i.cfg.OnChangelogDismiss != nil {
-				i.cfg.OnChangelogDismiss()
-			}
 		}
 		i.invalidate()
 		return false
@@ -2640,6 +2742,15 @@ func (i *Interactive) handleKey(ctx context.Context, k tui.Key) (done bool) {
 			i.fileSuggest.Reset()
 			return i.runSlash(ctx, command)
 		}
+	}
+
+	// Navigation actions only apply to popups, never main-editor text,
+	// prompt history, or chat scrolling.
+	if binding, ok := lookupKeyBinding(i.keymap, k); ok && binding.action != "" {
+		if !i.suggest.Active(i.ed.Value()) && !i.fileSuggest.Active(i.ed.Value()) && !i.pathSuggest.Active(i.ed.Value()) {
+			return false
+		}
+		k = navigationKey(i.keymap, k)
 	}
 
 	if slot := quickModelShortcutSlot(k); slot > 0 {
@@ -2756,11 +2867,8 @@ func (i *Interactive) handleKey(ctx context.Context, k tui.Key) (done bool) {
 	case tui.KeyCtrlO:
 		i.toggleToolExpansion()
 		return false
-	case tui.KeyPageUp:
-		i.scrollBy(+i.chatPage())
-		return false
-	case tui.KeyPageDown:
-		i.scrollBy(-i.chatPage())
+	case tui.KeyPageUp, tui.KeyPageDown:
+		i.scrollPage(k)
 		return false
 	case tui.KeyUp:
 		// Alt/Option+Up: pop the most recently queued ("sliding in")
@@ -2927,7 +3035,7 @@ func (i *Interactive) handleKey(ctx context.Context, k tui.Key) (done bool) {
 	if k.Kind == tui.KeyEsc {
 		i.clipboardImages = nil
 	}
-	if submit := i.ed.HandleKey(k); submit {
+	if submit := i.handleEditorKey(k); submit {
 		// SubmitValue() expands any [pasted text #N +L lines]
 		// placeholders back into their bodies; the raw Value()
 		// is only what the user sees on screen.
@@ -3052,7 +3160,7 @@ func (i *Interactive) pasteClipboard() {
 		return
 	}
 	if pastedText {
-		i.ed.HandleKey(key)
+		i.handleEditorKey(key)
 		i.statusErr = ""
 		i.statusOK = ""
 		return
@@ -3154,10 +3262,20 @@ func userMessageText(m provider.Message) string {
 // timeouts surface as a status_err line.
 
 func (i *Interactive) invokeExtensionCommand(ctx context.Context, name, args string) {
+	label := "extension /" + name
+	if i.isBuiltinCommand(name) {
+		label = "/" + name
+		if name == "mcp" && i.openMCPManager(args) {
+			return
+		}
+		if strings.EqualFold(strings.TrimSpace(args), "reload") {
+			i.cancelAndWaitForIdle()
+		}
+	}
 	resp, err := i.cfg.Extensions.Invoke(ctx, name, args, 30*time.Second)
 	if err != nil {
 		i.mu.Lock()
-		i.statusErr = "extension /" + name + ": " + err.Error()
+		i.statusErr = label + ": " + err.Error()
 		i.statusOK = ""
 		i.mu.Unlock()
 		i.invalidate()
@@ -3165,7 +3283,7 @@ func (i *Interactive) invokeExtensionCommand(ctx context.Context, name, args str
 	}
 	if resp.Error != "" {
 		i.mu.Lock()
-		i.statusErr = "extension /" + name + ": " + resp.Error
+		i.statusErr = label + ": " + resp.Error
 		i.statusOK = ""
 		i.mu.Unlock()
 		i.invalidate()
@@ -3213,8 +3331,12 @@ func (i *Interactive) applyExtensionCommandResponse(name string, resp extproto.C
 		i.ed.Insert(resp.Insert)
 		i.invalidate()
 	case "display":
-		i.appendExtensionNote(name, resp.Display, "info")
-		i.invalidate()
+		if i.isBuiltinCommand(name) {
+			i.showBuiltinCommand(name, resp.Display)
+		} else {
+			i.appendExtensionNote(name, resp.Display, "info")
+			i.invalidate()
+		}
 	case "noop", "":
 		// nothing
 	default:
@@ -3229,6 +3351,10 @@ func (i *Interactive) applyExtensionCommandResponse(name string, resp extproto.C
 // chat. Levels: "info" (muted), "warn" (warning), "error" (error),
 // "success" (tool/ok green).
 func (i *Interactive) appendExtensionNote(extName, msg, level string) {
+	i.appendNote(extName, msg, level, false)
+}
+
+func (i *Interactive) appendNote(extName, msg, level string, startup bool) {
 	if msg == "" {
 		return
 	}
@@ -3244,15 +3370,24 @@ func (i *Interactive) appendExtensionNote(extName, msg, level string) {
 		color = i.cfg.Theme.Tool
 	}
 	prefix := i.cfg.Theme.FG256(i.cfg.Theme.Accent, "["+extName+"] ")
-	for _, line := range strings.Split(msg, "\n") {
+	if !startup {
 		i.statusOK = "" // clear any stale ok
 		i.statusErr = ""
-		i.extNotes = append(i.extNotes, prefix+i.cfg.Theme.FG256(color, line))
+	}
+	for _, line := range strings.Split(msg, "\n") {
+		note := prefix + i.cfg.Theme.FG256(color, line)
+		if startup {
+			i.startupNotes = append(i.startupNotes, note)
+		} else {
+			i.extNotes = append(i.extNotes, note)
+		}
 	}
 	// Extension slash commands complete asynchronously. If their result is
 	// displayed while confirmation is waiting, keep Esc assigned to the note
 	// until it is dismissed rather than letting it answer the tool call.
-	i.confirmDialog.Blur()
+	if !startup {
+		i.confirmDialog.Blur()
+	}
 }
 
 // HostHooks implementation for the extension manager. The manager
@@ -3261,33 +3396,39 @@ func (i *Interactive) appendExtensionNote(extName, msg, level string) {
 
 // Notify is the manager's NotifyFromExt entry point.
 func (i *Interactive) Notify(extName, level, message string) {
-	i.appendExtensionNote(extName, message, level)
+	i.mu.Lock()
+	startup := !i.startupComplete
+	i.mu.Unlock()
+	i.appendNote(extName, message, level, startup)
+	i.invalidate()
+}
+
+// NotifyStartup places a startup notification above the conversation even
+// when asynchronous initialization finishes after the user starts chatting.
+func (i *Interactive) NotifyStartup(extName, level, message string) {
+	i.appendNote(extName, message, level, true)
 	i.invalidate()
 }
 
 // ClearNotes removes every note line owned by extName from the
-// bottom-sticky ext-notes block. Extensions use this to retract a
+// startup and runtime notes blocks. Extensions use this to retract a
 // transient status line (e.g. an approval prompt) once it no longer
 // applies, instead of leaving it stacked forever. Notes from other
 // extensions and internal notes (auto-compact) are left untouched.
 func (i *Interactive) ClearNotes(extName string) {
 	marker := "[" + extName + "] "
 	i.mu.Lock()
-	if len(i.extNotes) == 0 {
-		i.mu.Unlock()
-		return
-	}
-	kept := i.extNotes[:0:0]
 	changed := false
-	for _, line := range i.extNotes {
-		if strings.Contains(line, marker) {
-			changed = true
-			continue
+	for _, notes := range []*[]string{&i.extNotes, &i.startupNotes} {
+		kept := (*notes)[:0:0]
+		for _, line := range *notes {
+			if strings.Contains(line, marker) {
+				changed = true
+				continue
+			}
+			kept = append(kept, line)
 		}
-		kept = append(kept, line)
-	}
-	if changed {
-		i.extNotes = kept
+		*notes = kept
 	}
 	i.mu.Unlock()
 	if changed {
@@ -3360,6 +3501,7 @@ func (i *Interactive) applyChangedCWD(ag *core.Agent, provider, model, cwd strin
 	i.mu.Lock()
 	i.agent = ag
 	i.cfg.CWD = cwd
+	i.view.ForgetShellCWD()
 	i.cfg.StartupContextPaths = append([]string(nil), startupContextPaths...)
 	i.view.StartupContextPaths = nil
 	if i.cfg.ShowInstructionsAtStartup != nil && *i.cfg.ShowInstructionsAtStartup {
@@ -3446,10 +3588,9 @@ func (i *Interactive) SubmitOrQueue(text string, images []provider.ImageBlock) {
 // currently shown (or last shown). Used by the dismiss callback
 // to store the correct version for dev builds.
 func (i *Interactive) ChangelogVersion() string {
-	if i.changelogDialog != nil {
-		return i.changelogDialog.version
-	}
-	return ""
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.startupChangelog.Version
 }
 
 func (i *Interactive) CancelTurn() {
@@ -3482,8 +3623,7 @@ func (i *Interactive) OpenPanel(extName string, spec extproto.PanelSpec) {
 	i.confirmDialog.Blur()
 	if i.cfg.Extensions != nil {
 		cols, rows := i.cfg.Terminal.Size()
-		_ = cols
-		_ = rows
+		i.reportExtPanelSizeLocked(cols, rows)
 	}
 	i.invalidate()
 }
@@ -3816,6 +3956,7 @@ func (i *Interactive) openSettingsDialog() {
 				i.chatTimestampDateSetting(),
 			},
 		},
+		i.reasoningPreviewSetting(),
 		{
 			key:   "show_instructions_at_startup",
 			label: "show loaded resources at startup",
@@ -3827,12 +3968,6 @@ func (i *Interactive) openSettingsDialog() {
 			label: "tui settings",
 			desc:  "choose input chrome and where status information appears",
 			children: []settingsItem{
-				{
-					key:   "tui_click_to_position",
-					label: "click to position cursor",
-					desc:  "click in the main input, or drag visible text to select. Ctrl+C copies the selection",
-					value: i.cfg.TUIClickToPosition,
-				},
 				{
 					key:     "tui_input_style",
 					label:   "input style",
@@ -3874,6 +4009,7 @@ func (i *Interactive) openSettingsDialog() {
 		})
 	}
 	items = i.appendPowerShellSetting(items, runtime.GOOS)
+	i.settingsDialog.version = i.cfg.Version
 	i.settingsDialog.Open(items)
 }
 
@@ -4095,8 +4231,8 @@ func (i *Interactive) refreshQuickModelSettingsItem(slot int) {
 }
 
 func (i *Interactive) applySettingToggle(key string, value bool) {
-	if key == "tui_click_to_position" {
-		i.applyClickToPosition(value)
+	if key == "show_reasoning" {
+		i.applyShowReasoning(value)
 		return
 	}
 	if key == "chat_timestamps" {
@@ -4768,6 +4904,7 @@ func longestCommonPrefix(ss []string) string {
 }
 
 func (i *Interactive) runSlash(ctx context.Context, cmd string) (done bool) {
+	i.finishStartup()
 	parts := strings.Fields(cmd)
 	if len(parts) == 0 {
 		return false
@@ -4820,6 +4957,8 @@ func (i *Interactive) runSlash(ctx context.Context, cmd string) (done bool) {
 		i.pendingRescueImages = nil
 		i.statusErr = ""
 		i.statusOK = "started new session"
+		i.resetCompactionCountsLocked()
+		i.awaitingInitialUserMessage = false
 		i.helpBlock = nil
 		i.parkedTurn = 0
 		i.parkedTotal = 0
@@ -4833,6 +4972,7 @@ func (i *Interactive) runSlash(ctx context.Context, cmd string) (done bool) {
 		i.inputHistoryIndex = -1
 		i.pendingFork = false
 		i.view.Messages = nil
+		i.view.ForgetShellCWD()
 		i.view.TailLimit = 0
 		i.view.InvalidateRenderCache()
 		i.mu.Unlock()
@@ -4845,6 +4985,7 @@ func (i *Interactive) runSlash(ctx context.Context, cmd string) (done bool) {
 			i.agent.SetMessages(nil)
 		}
 		i.mu.Lock()
+		i.view.ForgetShellCWD()
 		i.toolCalls = map[string]*tui.ToolCallView{}
 		i.toolOrder = nil
 		i.toolGate = map[string]int{}
@@ -4855,6 +4996,9 @@ func (i *Interactive) runSlash(ctx context.Context, cmd string) (done bool) {
 		i.parkedTotal = 0
 		i.scrollOffset = 0
 		i.extNotes = nil
+		i.startupNotes = nil
+		i.resetCompactionCountsLocked()
+		i.awaitingInitialUserMessage = false
 		i.reloadErrors = nil
 		i.view.InvalidateRenderCache()
 		i.mu.Unlock()
@@ -5005,6 +5149,7 @@ func (i *Interactive) runSlash(ctx context.Context, cmd string) (done bool) {
 		// agent + session. Reset transient TUI state so the new
 		// session opens clean.
 		i.mu.Lock()
+		i.view.ForgetShellCWD()
 		i.toolCalls = map[string]*tui.ToolCallView{}
 		i.toolOrder = nil
 		i.toolGate = map[string]int{}
@@ -5055,7 +5200,7 @@ func (i *Interactive) runSlash(ctx context.Context, cmd string) (done bool) {
 			if len(parts) >= 3 {
 				arg = strings.Join(parts[2:], " ")
 			}
-			i.doSessionOp(action, arg)
+			i.doSessionOp(ctx, action, arg)
 			break
 		}
 		i.openSessionOpsDialog()
@@ -5187,7 +5332,7 @@ func (i *Interactive) openLogoutDialog() {
 // is torn down so the user is forced through /login before their next
 // prompt.
 //
-// target: "anthropic" | "openai" | "kimi" | "github-copilot" | "all"
+// target is a built-in or stored provider ID, or "all".
 func (i *Interactive) doLogout(target string) {
 	if i.cfg.AuthManager == nil {
 		i.mu.Lock()
@@ -5203,21 +5348,32 @@ func (i *Interactive) doLogout(target string) {
 		return
 	}
 
+	creds, err := store.Load()
+	if err != nil {
+		i.mu.Lock()
+		i.statusErr = "read auth store: " + err.Error()
+		i.mu.Unlock()
+		return
+	}
+
 	var providers []string
 	switch target {
 	case "", "all":
 		providers = append([]string{"anthropic", "openai", "openai-codex", "kimi", "google", "github-copilot"}, auth.APIKeyProviders()...)
+		// Stored custom providers remain logout targets even after their
+		// definitions have been removed from models.json.
+		var additional []string
+		for p := range creds.AdditionalAPIKeyCreds {
+			if !slices.Contains(providers, p) {
+				additional = append(additional, p)
+			}
+		}
+		slices.Sort(additional)
+		providers = append(providers, additional...)
 	case "anthropic", "openai", "openai-codex", "kimi", "google", "github-copilot":
 		providers = []string{target}
 	default:
-		known := false
-		for _, p := range auth.APIKeyProviders() {
-			if target == p {
-				known = true
-				break
-			}
-		}
-		if !known {
+		if !creds.Has(target) && !slices.Contains(auth.APIKeyProviders(), target) {
 			i.mu.Lock()
 			i.statusErr = "unknown provider: " + target
 			i.mu.Unlock()
@@ -5374,12 +5530,7 @@ func (i *Interactive) startAPIKeyFlow(provider string) {
 	if provider == "kimi" && i.cfg.SetKimiCLIFallbackDisabled != nil {
 		_ = i.cfg.SetKimiCLIFallbackDisabled(false)
 	}
-	url, err := i.cfg.AuthManager.StartAPIKey(provider)
-	if err != nil {
-		i.dialog.ShowResult(false, err.Error())
-		return
-	}
-	i.dialog.ShowWaiting(url)
+	i.dialog.ShowAPIKeyEntry()
 }
 
 func (i *Interactive) startOAuthFlow(provider string) {
@@ -5482,7 +5633,7 @@ func (i *Interactive) openBtwDialog(args []string) {
 	i.btwDialog.fileContext = i.runCtx
 	i.btwDialog.mu.Unlock()
 	i.btwDialog.Open(i.cfg.Theme, i.agent, i.agent.System, i.cfg.Model, i.cfg.CWD, seed, i.compactModeEnabled(), i.cfg.FlatTools, tui.NormalizeInputStyle(i.cfg.TUIInputStyle) == tui.InputStyleLines, i.invalidate)
-	i.invalidate()
+	i.scrollToBottom()
 }
 
 // submitOrQueuePrompt submits a slash command's expanded prompt immediately,
@@ -5661,6 +5812,9 @@ func (i *Interactive) applySessionSelection(path string) {
 			i.invalidate()
 			return
 		}
+		i.resetCompactionCountsLocked()
+		i.awaitingInitialUserMessage = false
+		i.view.ForgetShellCWD()
 		i.statusOK = "resumed session: " + path
 		i.statusErr = ""
 		i.parkedTurn = 0
@@ -5799,6 +5953,14 @@ func (i *Interactive) swapModel(prov, model string, builder func(string, string)
 		i.mu.Unlock()
 		return
 	}
+	if i.cfg.CheckProviderEnabled != nil {
+		if err := i.cfg.CheckProviderEnabled(m.Provider); err != nil {
+			i.mu.Lock()
+			i.statusErr = err.Error()
+			i.mu.Unlock()
+			return
+		}
+	}
 	// Same provider AND not a rescue retry: just swap the model on
 	// the existing agent. Mixed-API providers dispatch from model metadata,
 	// so the client remains reusable. Rescue retries always rebuild so a stale
@@ -5890,16 +6052,34 @@ func (i *Interactive) handleAuthEvent(ev auth.Event) {
 	case "error":
 		i.dialog.ShowResult(false, ev.Message)
 	case "success":
-		// Rebuild the agent with the fresh credential for the provider
-		// that was just logged in. Use BuildAgentFor to explicitly specify
-		// the provider, since BuildAgent would read from config.json which
-		// may not have been updated yet.
-		ag, prov, model, err := i.cfg.BuildAgentFor(ev.Provider, "")
+		// Refresh credentials without implicitly routing an active session
+		// to a different provider or model.
+		i.mu.Lock()
+		current, currentProvider, currentModel := i.agent, i.cfg.Provider, i.cfg.Model
+		i.mu.Unlock()
+		build := i.cfg.BuildAgent
+		if current != nil && i.cfg.BuildAgentFor != nil {
+			build = func() (*core.Agent, string, string, error) {
+				return i.cfg.BuildAgentFor(currentProvider, currentModel)
+			}
+		} else if current == nil && i.cfg.BuildAgentAfterLogin != nil {
+			build = func() (*core.Agent, string, string, error) {
+				return i.cfg.BuildAgentAfterLogin(ev.Provider)
+			}
+		}
+		ag, prov, model, err := build()
 		if err != nil {
 			i.dialog.ShowResult(false, err.Error())
 			return
 		}
 		i.mu.Lock()
+		if current != nil && ag != nil {
+			// Hydrate in memory rather than appending to the session file.
+			ag.SetMessages(current.Messages())
+			ag.SeedCost(current.Cost())
+			ag.SeedLastTurnUsage(current.LastTurnUsage())
+			ag.SessionID = current.SessionID
+		}
 		i.agent = ag
 		i.cfg.Provider = prov
 		i.cfg.Model = model
@@ -5973,7 +6153,7 @@ func (i *Interactive) runCompact(parent context.Context, auto bool) {
 	go func() {
 		// Sink discards deltas — we don't stream the summary to the UI.
 		sink := func(delta string) {}
-		summary, err := i.agent.Compact(ctx, 4, sink)
+		summary, err := i.compactTranscript(ctx, 4, sink)
 		_ = summary
 		i.mu.Lock()
 		i.busy = false
@@ -5991,6 +6171,7 @@ func (i *Interactive) runCompact(parent context.Context, auto bool) {
 		var nextTool *toolPromptRequest
 		var hasNext bool
 		var continueExisting bool
+		var resumePending bool
 
 		switch {
 		case err != nil && ctx.Err() != nil:
@@ -6041,6 +6222,7 @@ func (i *Interactive) runCompact(parent context.Context, auto bool) {
 				continueExisting = true
 				i.continueAfterCompact = false
 			case i.hasPendingCompactPrompt:
+				resumePending = true
 				next = i.pendingCompactPrompt
 				nextImages = i.pendingCompactImages
 				nextTool = i.pendingCompactTool
@@ -6072,6 +6254,8 @@ func (i *Interactive) runCompact(parent context.Context, auto bool) {
 			}
 			if continueExisting {
 				i.startTurnRequest(p, "", nil, true)
+			} else if resumePending {
+				i.startTurnRequestWithPrelude(p, next, nextImages, false, nextTool, false)
 			} else {
 				i.startTurnWithPrelude(p, next, nextImages, nextTool)
 			}
@@ -6112,6 +6296,7 @@ func ShellEscapeCommand(text string) (string, bool) {
 // in flight. Its terminal-log output is appended to the transcript as
 // user context without automatically starting a model turn.
 func (i *Interactive) startShellEscape(parent context.Context, cmd string) {
+	i.finishStartup()
 	i.mu.Lock()
 	if i.busy || i.shellRunning {
 		i.statusErr = "busy — wait for the current turn to finish before running a shell command"
@@ -6145,13 +6330,19 @@ func (i *Interactive) startShellEscape(parent context.Context, cmd string) {
 	i.helpBlock = nil
 	sandbox := i.cfg.Sandbox
 	cwd := i.cfg.CWD
+	shell := append([]string(nil), i.cfg.Shell...)
+	timeoutSeconds := i.cfg.ShellTimeoutSeconds
+	startupFile := ""
+	if i.cfg.ZotHome != "" {
+		startupFile = filepath.Join(i.cfg.ZotHome, ".bashrc")
+	}
 	i.mu.Unlock()
 	i.invalidate()
 
 	go func() {
 		defer cancel()
 		raw, _ := json.Marshal(map[string]any{"command": cmd})
-		bash := &tools.BashTool{CWD: cwd, Sandbox: sandbox}
+		bash := &tools.BashTool{CWD: cwd, Sandbox: sandbox, StartupFile: startupFile, Shell: shell, TimeoutSeconds: timeoutSeconds}
 		progress := func(chunk string) {
 			i.mu.Lock()
 			i.shellLive += chunk
@@ -6227,21 +6418,29 @@ type toolPromptRequest struct {
 }
 
 func (i *Interactive) startTurnWithPrelude(parent context.Context, prompt string, images []provider.ImageBlock, tool *toolPromptRequest) {
-	i.startTurnRequestWithPrelude(parent, prompt, images, false, tool)
+	i.startTurnRequestWithPrelude(parent, prompt, images, false, tool, true)
 }
 
 func (i *Interactive) startTurnRequest(parent context.Context, prompt string, images []provider.ImageBlock, overflowRecoveryAttempted bool) {
-	i.startTurnRequestWithPrelude(parent, prompt, images, overflowRecoveryAttempted, nil)
+	i.startTurnRequestWithPrelude(parent, prompt, images, overflowRecoveryAttempted, nil, !overflowRecoveryAttempted)
 }
 
-func (i *Interactive) startTurnRequestWithPrelude(parent context.Context, prompt string, images []provider.ImageBlock, overflowRecoveryAttempted bool, tool *toolPromptRequest) {
+func (i *Interactive) startTurnRequestWithPrelude(parent context.Context, prompt string, images []provider.ImageBlock, overflowRecoveryAttempted bool, tool *toolPromptRequest, newInput bool) {
+	i.startTurnRun(parent, prompt, images, overflowRecoveryAttempted, tool, newInput, overflowRecoveryAttempted)
+}
+
+// continueExisting resumes history without appending another user message.
+// It is independent of overflowRecoveryAttempted so manual retries can still
+// recover a subsequent context overflow through compaction.
+func (i *Interactive) startTurnRun(parent context.Context, prompt string, images []provider.ImageBlock, overflowRecoveryAttempted bool, tool *toolPromptRequest, newInput, continueExisting bool) {
+	i.finishStartup()
 	if i.rejectAttachedImagePrompt(images) {
 		return
 	}
 	if tool != nil && i.rejectAttachedAction("extension tool_prompt", "submit a plain prompt for the host to execute") {
 		return
 	}
-	if overflowRecoveryAttempted && i.rejectAttachedAction("local continuation", "context recovery is managed by the host") {
+	if continueExisting && i.rejectAttachedAction("local continuation", "continuation is managed by the host") {
 		return
 	}
 	if i.agent == nil {
@@ -6261,12 +6460,23 @@ func (i *Interactive) startTurnRequestWithPrelude(parent context.Context, prompt
 	// The condense flow re-fires the user's queued prompt for us, so
 	// we just hand it off and exit.
 	i.mu.Lock()
+	// Reset before pre-turn compaction, but not when resuming its pending
+	// request or recovering the same input after context overflow.
+	if newInput {
+		i.resetCompactionCountsLocked()
+		i.awaitingInitialUserMessage = true
+	}
+	i.agent.SetStreamReasoning(i.cfg.ShowReasoning)
 	needsPreCompact := !overflowRecoveryAttempted && !i.autoCompacting && i.shouldAutoCompactLocked()
 	if needsPreCompact {
-		i.pendingCompactPrompt = prompt
-		i.pendingCompactImages = append([]provider.ImageBlock(nil), images...)
-		i.pendingCompactTool = tool
-		i.hasPendingCompactPrompt = true
+		if continueExisting {
+			i.continueAfterCompact = true
+		} else {
+			i.pendingCompactPrompt = prompt
+			i.pendingCompactImages = append([]provider.ImageBlock(nil), images...)
+			i.pendingCompactTool = tool
+			i.hasPendingCompactPrompt = true
+		}
 		i.statusErr = ""
 		i.extNotes = append(i.extNotes, autoCompactNoteLine(i.cfg.Theme, "context near limit — condensing history before sending..."))
 		i.pendingPostCompactNote = "context auto-compacted; sending your last message"
@@ -6279,8 +6489,10 @@ func (i *Interactive) startTurnRequestWithPrelude(parent context.Context, prompt
 
 	ctx, cancel := context.WithCancel(parent)
 	i.mu.Lock()
-	if !overflowRecoveryAttempted && !i.awaitingStartupPre {
-		prompt = i.preloadPinnedPromptLocked(prompt)
+	if !continueExisting && !i.awaitingStartupPre {
+		var instructions string
+		prompt, instructions = i.preloadPinnedPromptLocked(prompt)
+		ctx = core.WithPinnedInstructions(ctx, instructions)
 	}
 	i.busy = true
 	i.programOutcome = "working"
@@ -6349,7 +6561,7 @@ func (i *Interactive) startTurnRequestWithPrelude(parent context.Context, prompt
 			err = i.cfg.PromptDriverWithImages(ctx, i.agent, prompt, images, sink)
 		} else if i.cfg.PromptDriver != nil {
 			err = i.cfg.PromptDriver(ctx, i.agent, prompt, sink)
-		} else if overflowRecoveryAttempted {
+		} else if continueExisting {
 			err = i.agent.Continue(ctx, sink)
 		} else if tool != nil {
 			stopTracking := i.cfg.Extensions.TrackToolCall(tool.call.ID, tool.origin)
@@ -6491,11 +6703,16 @@ func (i *Interactive) openRescueDialog(activeProvider, failedProvider, failedMod
 	if fprov == "" {
 		fprov = activeProvider
 	}
+	// Catalog callbacks may take their own locks. Build outside i.mu, then
+	// publish the dialog with the pending input as one state update.
+	dialog := newRescueDialog()
+	dialog.catalog = i.rescueDialog.catalog
+	dialog.Open(failedModel, loggedIn, fprov, failedModel, reason, prompt)
 	i.mu.Lock()
 	i.pendingRescuePrompt = prompt
 	i.pendingRescueImages = images
+	*i.rescueDialog = *dialog
 	i.mu.Unlock()
-	i.rescueDialog.Open(failedModel, loggedIn, fprov, failedModel, reason, prompt)
 	i.invalidate()
 }
 
@@ -6549,20 +6766,7 @@ func autoCompactNoteLine(th tui.Theme, msg string) string {
 // large. Providers surface this as either HTTP 413 or semantic context
 // errors with differing codes and messages.
 func isContextOverflowError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "http 413") ||
-		strings.Contains(msg, " 413") ||
-		strings.HasPrefix(msg, "413 ") ||
-		strings.Contains(msg, "payload too large") ||
-		strings.Contains(msg, "request entity too large") ||
-		strings.Contains(msg, "input exceeds the context window") ||
-		strings.Contains(msg, "context window exceeded") ||
-		strings.Contains(msg, "maximum context length") ||
-		strings.Contains(msg, "context_length_exceeded") ||
-		(strings.Contains(msg, "input") && strings.Contains(msg, "exceeds the maximum number of tokens"))
+	return provider.IsContextOverflowError(err)
 }
 
 const defaultAutoCompactThreshold = 85
@@ -6610,7 +6814,13 @@ func (i *Interactive) handleEvent(ev core.AgentEvent) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	switch e := ev.(type) {
+	case core.EvUserMessage:
+		if !i.awaitingInitialUserMessage {
+			i.resetCompactionCountsLocked()
+		}
+		i.awaitingInitialUserMessage = false
 	case core.EvAssistantStart:
+		i.reasoning.Reset()
 		// Fires at the top of every oneTurn, including follow-up
 		// turns after tool use. Without this, the streaming buffer
 		// is still marked off from the previous assistant message
@@ -6631,6 +6841,16 @@ func (i *Interactive) handleEvent(ev core.AgentEvent) {
 		i.toolCalls = map[string]*tui.ToolCallView{}
 		i.toolOrder = nil
 		i.toolGate = map[string]int{}
+	case core.EvError:
+		i.reasoning.Reset()
+	case core.EvDone:
+		if !i.streamFlushPending {
+			i.reasoning.Reset()
+		}
+	case core.EvReasoningDelta:
+		if i.cfg.ShowReasoning {
+			i.reasoning.Append(e.Delta)
+		}
 	case core.EvTextDelta:
 		// Buffer into streamPending; the paintPace ticker drains
 		// it into i.streaming a few runes at a time for a smooth
@@ -6653,6 +6873,7 @@ func (i *Interactive) handleEvent(ev core.AgentEvent) {
 		}
 		i.resetStreamingStateLocked()
 	case core.EvToolUseStart:
+		i.view.RememberShellCWD(e.ID, e.Name, i.cfg.CWD)
 		// Live streaming: pre-create the view so the user sees the
 		// tool call being composed in real time. Any subsequent
 		// EvToolCall for the same ID updates the same struct (the
@@ -6683,6 +6904,7 @@ func (i *Interactive) handleEvent(ev core.AgentEvent) {
 			tc.Streaming = false
 		}
 	case core.EvToolCall:
+		i.view.RememberShellCWD(e.ID, e.Name, i.cfg.CWD)
 		// If we already pre-created the view during streaming, just
 		// refresh the final Args summary. Otherwise create a new one
 		// (non-streaming providers or legacy paths).
@@ -6740,6 +6962,9 @@ func (i *Interactive) handleEvent(ev core.AgentEvent) {
 			i.lastCtxInput = e.Usage.InputTokens + e.Usage.CacheReadTokens + e.Usage.CacheWriteTokens
 		}
 	case core.EvTurnEnd:
+		if !i.streamFlushPending {
+			i.reasoning.Reset()
+		}
 		if e.Stop == provider.StopAborted {
 			i.resetStreamingStateLocked()
 			i.statusErr = ""
@@ -7025,11 +7250,13 @@ func (a telegramSenderAdapter) Active() bool {
 // swarmWatchEntry is one tracked auto-swarm sub-agent. It records the
 // delegated turn's outcome separately from the long-lived daemon status.
 type swarmWatchEntry struct {
-	agent   *swarm.Agent
-	task    string
-	done    bool
-	outcome string
-	err     string
+	agent     *swarm.Agent
+	task      string
+	done      bool
+	outcome   string
+	err       string
+	snapshot  *swarm.AgentSnapshot
+	requestID string
 }
 
 // TrackSwarmAgent is the exported entry point used by the cli to
@@ -7079,25 +7306,37 @@ func (i *Interactive) completeSwarmWatchEntry(entry *swarmWatchEntry, outcome, e
 		i.swarmWatchMu.Unlock()
 		return
 	}
+	snapshot := entry.agent.Snapshot()
+	if response, turnErr, ok := entry.agent.InitialTurnResult(); ok {
+		snapshot.LastAssistant = response
+		snapshot.Tail = ""
+		snapshot.Err = ""
+		errMsg = turnErr
+		outcome = "completed"
+		if turnErr != "" {
+			outcome = "failed"
+		}
+	}
+	entry.snapshot = &snapshot
 	entry.done = true
 	entry.outcome = outcome
 	entry.err = errMsg
-	allDone := true
-	for _, e := range i.swarmWatch {
-		if !e.done {
-			allDone = false
+	// Report each completed task immediately. One stalled sibling must not
+	// withhold every other agent's result.
+	for idx, e := range i.swarmWatch {
+		if e == entry {
+			i.swarmWatch = append(i.swarmWatch[:idx], i.swarmWatch[idx+1:]...)
 			break
 		}
 	}
-	var batch []*swarmWatchEntry
-	if allDone {
-		batch = i.swarmWatch
-		i.swarmWatch = nil
-	}
 	i.swarmWatchMu.Unlock()
-	if len(batch) != 0 {
-		i.flushSwarmSummary(batch)
+	if i.cfg.Swarm != nil {
+		active := i.cfg.Swarm.ActiveSession()
+		if active != "" && entry.agent.SessionID != active {
+			return
+		}
 	}
+	i.flushSwarmSummary([]*swarmWatchEntry{entry})
 }
 
 // flushSwarmSummary composes a synthetic user turn describing every
@@ -7113,16 +7352,22 @@ func (i *Interactive) flushSwarmSummary(batch []*swarmWatchEntry) {
 	fmt.Fprintf(&sb, "[auto-swarm update] %d sub-agent(s) finished:\n\n", len(batch))
 	for idx, e := range batch {
 		snap := e.agent.Snapshot()
+		if e.snapshot != nil {
+			snap = *e.snapshot
+		}
 		status := e.outcome
 		if status == "" {
 			status = string(snap.Status)
 		}
-		task := snap.Task
+		task := e.task
 		if task == "" {
-			task = e.task
+			task = snap.Task
 		}
 		fmt.Fprintf(&sb, "%d. agent %s - status: %s\n", idx+1, snap.ID, status)
 		fmt.Fprintf(&sb, "   task: %s\n", truncateForSummary(task, 240))
+		if e.requestID != "" {
+			fmt.Fprintf(&sb, "   request: %s\n", e.requestID)
+		}
 		if snap.Err != "" {
 			fmt.Fprintf(&sb, "   error: %s\n", truncateForSummary(snap.Err, 240))
 		} else if e.err != "" {
@@ -7137,7 +7382,7 @@ func (i *Interactive) flushSwarmSummary(batch []*swarmWatchEntry) {
 		}
 		sb.WriteString("\n")
 	}
-	sb.WriteString("Briefly summarise the collective outcome for the user. Reference the agents by id. If any failed, suggest a follow-up; otherwise confirm completion. Do not spawn new sub-agents unless the user asks.")
+	sb.WriteString("Briefly summarise the reported task outcome, referencing agent and request ids. Other agents may still be working, so do not claim the entire request is complete without checking. If work failed or was interrupted, inspect its state before suggesting an explicit recovery. Never silently retry interrupted work. Do not spawn new sub-agents unless the user asks.")
 	i.SubmitOrQueue(sb.String(), nil)
 }
 
@@ -7192,46 +7437,47 @@ func (i *Interactive) applyOpenRouterServerTools(active bool) {
 	if i.agent == nil {
 		return
 	}
-	current := i.agent.Tools
-	next := core.Registry{}
-	for name, t := range current {
-		if tools.IsOpenRouterServerTool(name) {
-			continue
+	i.agent.UpdateTools(func(next core.Registry) core.Registry {
+		for name := range next {
+			if tools.IsOpenRouterServerTool(name) {
+				delete(next, name)
+			}
 		}
-		next[name] = t
-	}
-	i.agent.MaxToolCalls = 0
-	if active && !i.cfg.NoTools && i.cfg.Provider == "openrouter" && !strings.Contains(strings.ToLower(i.cfg.Model), "@preset/") {
-		for _, t := range tools.OpenRouterServerTools() {
-			next[t.Name()] = t
+		i.agent.MaxToolCalls = 0
+		if active && !i.cfg.NoTools && i.cfg.Provider == "openrouter" && !strings.Contains(strings.ToLower(i.cfg.Model), "@preset/") {
+			for _, t := range tools.OpenRouterServerTools() {
+				next[t.Name()] = t
+			}
+			i.agent.MaxToolCalls = tools.ResolveToolCallLimit(i.cfg.OpenRouterServerToolCallLimit)
 		}
-		i.agent.MaxToolCalls = tools.ResolveToolCallLimit(i.cfg.OpenRouterServerToolCallLimit)
-	}
-	i.agent.SetTools(next)
+		return next
+	})
 }
 
 func (i *Interactive) applyAutoSwarmTool(active bool) {
+	i.swarmToolsEnabled.Store(active)
 	if i.agent == nil {
 		return
 	}
-	current := i.agent.Tools
-	next := core.Registry{}
-	for name, t := range current {
-		if name == "swarm_spawn" {
-			continue
+	i.agent.UpdateTools(func(next core.Registry) core.Registry {
+		delete(next, "swarm_spawn")
+		for _, name := range []string{"swarm_status", "swarm_kill", "swarm_send", "swarm_cancel", "swarm_resume"} {
+			delete(next, name)
 		}
-		next[name] = t
-	}
-	if active && i.cfg.Swarm != nil {
-		next["swarm_spawn"] = &tools.SwarmSpawnTool{
-			Swarm:           i.cfg.Swarm,
-			Enabled:         func() bool { return true },
-			DefaultModel:    func() string { return i.cfg.Model },
-			DefaultProvider: func() string { return i.cfg.Provider },
-			OnSpawned:       i.trackSwarmAgent,
+		if active && i.cfg.Swarm != nil {
+			for _, tool := range tools.SwarmControlTools(i.cfg.Swarm, i.swarmToolsEnabled.Load, i.SwarmQueuedTurnCompleted) {
+				next[tool.Name()] = tool
+			}
+			next["swarm_spawn"] = &tools.SwarmSpawnTool{
+				Swarm:           i.cfg.Swarm,
+				Enabled:         i.swarmToolsEnabled.Load,
+				DefaultModel:    func() string { return i.cfg.Model },
+				DefaultProvider: func() string { return i.cfg.Provider },
+				OnSpawned:       i.trackSwarmAgent,
+			}
 		}
-	}
-	i.agent.SetTools(next)
+		return next
+	})
 }
 
 // applyTelegramTools registers (active=true) or removes (active=false)
@@ -7245,24 +7491,20 @@ func (i *Interactive) applyTelegramTools(active bool) {
 	if i.agent == nil {
 		return
 	}
-	current := i.agent.Tools
-	next := core.Registry{}
-	for name, t := range current {
-		if name == "telegram_send_image" || name == "telegram_send_file" {
-			continue
+	i.agent.UpdateTools(func(next core.Registry) core.Registry {
+		delete(next, "telegram_send_image")
+		delete(next, "telegram_send_file")
+		if active {
+			sender := telegramSenderAdapter{bridge: i.telegramBridge}
+			next["telegram_send_image"] = &tools.TelegramSendImageTool{
+				CWD: i.cfg.CWD, Sandbox: i.cfg.Sandbox, Sender: sender,
+			}
+			next["telegram_send_file"] = &tools.TelegramSendFileTool{
+				CWD: i.cfg.CWD, Sandbox: i.cfg.Sandbox, Sender: sender,
+			}
 		}
-		next[name] = t
-	}
-	if active {
-		sender := telegramSenderAdapter{bridge: i.telegramBridge}
-		next["telegram_send_image"] = &tools.TelegramSendImageTool{
-			CWD: i.cfg.CWD, Sandbox: i.cfg.Sandbox, Sender: sender,
-		}
-		next["telegram_send_file"] = &tools.TelegramSendFileTool{
-			CWD: i.cfg.CWD, Sandbox: i.cfg.Sandbox, Sender: sender,
-		}
-	}
-	i.agent.SetTools(next)
+		return next
+	})
 }
 
 // telegramStatus writes a one-liner describing the bridge state.
@@ -7355,7 +7597,7 @@ func (h *telegramHost) Notify(level, message string) {
 }
 
 // openSessionOpsDialog shows the picker for `/session` with no arg.
-// Always offers timeline, export, import, fork, and tree. The handlers bail
+// Always offers timeline, export, import, fork, tree, and copy-id. The handlers bail
 // with a clear status message when a precondition is not met (empty transcript
 // on fork; no parent/siblings on tree).
 func (i *Interactive) openSessionOpsDialog() {
@@ -7365,18 +7607,21 @@ func (i *Interactive) openSessionOpsDialog() {
 		{label: "import", action: "import", hint: "load a .zotsession file into this directory"},
 		{label: "fork", action: "fork", hint: "branch from a past user message into a new session"},
 		{label: "tree", action: "tree", hint: "switch between branches in this directory"},
+		{label: "copy session ID", action: "copy-id", hint: "copy the full current session UUID to the clipboard"},
 	}
 	i.sessionOpsDialog.Open(items)
 	i.invalidate()
 }
 
-// doSessionOp dispatches timeline, export, import, fork, or tree. arg is the
+// doSessionOp dispatches timeline, export, import, fork, tree, or copy-id. arg is the
 // optional positional argument from e.g. /session export <path>
 // or /session import <path>; timeline, fork, and tree ignore it.
-func (i *Interactive) doSessionOp(action, arg string) {
+func (i *Interactive) doSessionOp(ctx context.Context, action, arg string) {
 	switch action {
 	case "timeline":
 		i.openTimeline()
+	case "copy-id":
+		i.copySessionID(ctx, tui.WriteClipboardText)
 	case "export":
 		i.doSessionExport(arg)
 	case "import":
@@ -7387,7 +7632,7 @@ func (i *Interactive) doSessionOp(action, arg string) {
 		i.doSessionTree()
 	default:
 		i.mu.Lock()
-		i.statusErr = "unknown /session action: " + action + " (use timeline, export, import, fork, or tree)"
+		i.statusErr = "unknown /session action: " + action + " (use timeline, export, import, fork, tree, or copy-id)"
 		i.mu.Unlock()
 		i.invalidate()
 	}
@@ -7500,6 +7745,9 @@ func (i *Interactive) doSessionImport(src string) {
 		return
 	}
 	i.mu.Lock()
+	i.resetCompactionCountsLocked()
+	i.awaitingInitialUserMessage = false
+	i.view.ForgetShellCWD()
 	i.statusOK = "imported and switched to session " + friendlyPath(newPath)
 	i.statusErr = ""
 	i.mu.Unlock()
@@ -7674,6 +7922,9 @@ func (i *Interactive) applySessionTreeMessageSelection(src string, msgIdx, turnN
 	}
 	i.scrollToBottom()
 	i.mu.Lock()
+	i.resetCompactionCountsLocked()
+	i.awaitingInitialUserMessage = false
+	i.view.ForgetShellCWD()
 	if role == provider.RoleUser {
 		i.ed.SetValue(prompt)
 		i.statusOK = fmt.Sprintf("checked out before turn %d; edit and send to branch", turnNo)
@@ -7736,6 +7987,9 @@ func (i *Interactive) applyForkSelection(msgIdx int) {
 		return
 	}
 	i.mu.Lock()
+	i.resetCompactionCountsLocked()
+	i.awaitingInitialUserMessage = false
+	i.view.ForgetShellCWD()
 	i.statusOK = "forked and switched to new branch at " + friendlyPath(newPath)
 	i.statusErr = ""
 	i.mu.Unlock()
@@ -7769,6 +8023,7 @@ func assistantText(m provider.Message) string {
 // queue drain) so the pacer doesn't keep draining stale runes from
 // a prior turn. Must be called with i.mu held.
 func (i *Interactive) resetStreamingStateLocked() {
+	i.reasoning.Reset()
 	i.streaming.Reset()
 	i.streamPending = i.streamPending[:0]
 	i.streamFlushPending = false
@@ -7892,6 +8147,7 @@ func (i *Interactive) runStreamPacer(ctx context.Context) {
 				// and hides the streaming overlay.
 				if i.streamFlushPending {
 					i.streamFlushPending = false
+					i.reasoning.Reset()
 					i.streaming.Reset()
 					i.streamOn = false
 					i.openAllToolGatesLocked()

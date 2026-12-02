@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/patriceckhart/zot/packages/agent/codemode"
+	"github.com/patriceckhart/zot/packages/agent/keymap"
+	"github.com/patriceckhart/zot/packages/agent/tools"
 	providerpkg "github.com/patriceckhart/zot/packages/provider"
 	"github.com/patriceckhart/zot/packages/provider/auth"
 )
@@ -32,6 +34,23 @@ type Config struct {
 	Theme       string             `json:"theme"`
 	Codemode    *codemode.Settings `json:"codemode,omitempty"`
 
+	// Shell is an argv prefix for the bash tool and shell escapes.
+	// Empty preserves platform-specific shell auto-detection.
+	Shell []string `json:"shell,omitempty"`
+
+	// ShellTimeoutSeconds caps shell execution time. Zero means unlimited.
+	ShellTimeoutSeconds int `json:"shell_timeout_seconds,omitempty"`
+
+	// DisabledProviders blocks inference, credential resolution, and discovery.
+	DisabledProviders []string `json:"disabled_providers,omitempty"`
+
+	// HideSpeculativeModels hides unconfirmed catalog IDs from selection lists.
+	HideSpeculativeModels bool `json:"hide_speculative_models,omitempty"`
+
+	// SkillExclude omits filesystem paths and their descendants from skill
+	// discovery. Relative paths use the session starting directory.
+	SkillExclude []string `json:"skill_exclude,omitempty"`
+
 	// ToolRender selects how tool calls are drawn in interactive mode.
 	// "box" (default, or empty) wraps each call in a bordered panel;
 	// "flat" drops the frame for a quiet header line plus indented,
@@ -49,10 +68,8 @@ type Config struct {
 	// Ctrl+1..9. Cmd+1..9 may also work on terminals that forward Super.
 	QuickModelShortcuts []QuickModelShortcut `json:"quick_model_shortcuts,omitempty"`
 
-	// Keymap maps terminal key chords (for example "ctrl+shift+g") to
-	// interactive slash commands. Values may be built-in commands,
-	// extension commands, or /skill:<name> invocations.
-	Keymap map[string]string `json:"keymap,omitempty"`
+	// Keymap maps terminal chords to slash commands or contextual actions.
+	Keymap keymap.Map `json:"keymap,omitempty"`
 
 	// InlineImagesEnabled controls whether zot draws screenshots inline
 	// when the terminal supports an image protocol. nil/missing means
@@ -69,6 +86,9 @@ type Config struct {
 	// that triggers automatic transcript compaction in interactive mode.
 	// nil/missing means 85; zero disables percentage-based triggers.
 	AutoCompactThreshold *int `json:"auto_compact_threshold,omitempty"`
+
+	// CompactionMode selects side (default) or in_place summarization.
+	CompactionMode string `json:"compaction_mode,omitempty"`
 
 	// JailByDefault confines tools to the session working directory when
 	// a new agent starts. Off by default; nil/missing means disabled.
@@ -122,6 +142,9 @@ type Config struct {
 	// ChatTimestampDate is day_start (default) or every_message.
 	ChatTimestampDate string `json:"chat_timestamp_date,omitempty"`
 
+	// ShowReasoning displays compact live and saved reasoning tails in the interactive UI.
+	ShowReasoning bool `json:"show_reasoning,omitempty"`
+
 	// ShowInstructionsAtStartup lists loaded context files, extensions,
 	// and user-installed skills above the transcript. Off by default;
 	// nil/missing means disabled. Toggle from /settings.
@@ -131,7 +154,8 @@ type Config struct {
 	// "plain" (default), "lines", and "block".
 	TUIInputStyle string `json:"tui_input_style,omitempty"`
 
-	// TUIClickToPosition enables mouse reporting for main-input cursor placement.
+	// TUIClickToPosition is retained for config compatibility and is ignored.
+	// Scrolling and selection always use native terminal behavior.
 	TUIClickToPosition bool `json:"tui_click_to_position,omitempty"`
 
 	// TUIStatusPosition controls whether model, usage, and cwd information
@@ -259,18 +283,34 @@ func LoadConfig() (Config, error) {
 	if err := c.Codemode.Validate(); err != nil {
 		return c, err
 	}
+	if err := tools.ValidateShell(c.Shell); err != nil {
+		return c, err
+	}
+	if err := tools.ValidateShellTimeout(c.ShellTimeoutSeconds); err != nil {
+		return c, err
+	}
 	return c, nil
 }
 
 // SaveConfig writes the config file, creating parent dirs.
 func SaveConfig(c Config) error {
+	if err := tools.ValidateShellTimeout(c.ShellTimeoutSeconds); err != nil {
+		return err
+	}
+	if err := tools.ValidateShell(c.Shell); err != nil {
+		return err
+	}
 	if err := c.Codemode.Validate(); err != nil {
 		return err
 	}
-	// Preserve the existing user-defined keymap when saving other settings.
-	if existing, err := LoadConfig(); err == nil {
-		c.Keymap = existing.Keymap
+	// Refuse to overwrite an existing config that cannot be loaded.
+	// LoadConfig returns defaults without an error when the file is missing.
+	existing, err := LoadConfig()
+	if err != nil {
+		return fmt.Errorf("read existing config before saving: %w", err)
 	}
+	// Preserve the existing user-defined keymap when saving other settings.
+	c.Keymap = existing.Keymap
 
 	if err := os.MkdirAll(ZotHome(), 0o755); err != nil {
 		return err
@@ -312,6 +352,9 @@ func ResolveLlamaCPPConfig() (baseURL, apiKey string, err error) {
 }
 
 func resolveLlamaCPPConfig(ctx context.Context, commandMode apiKeyCommandMode) (baseURL, apiKey string, err error) {
+	if err := CheckProviderEnabled(providerpkg.LlamaCPPProviderID); err != nil {
+		return "", "", err
+	}
 	baseURL = strings.TrimSpace(os.Getenv("LLAMA_BASE_URL"))
 	apiKey = strings.TrimSpace(os.Getenv("LLAMA_API_KEY"))
 	if baseURL == "" {
@@ -382,6 +425,9 @@ const (
 )
 
 func resolveCredentialFull(ctx context.Context, provider, explicit string, commandMode apiKeyCommandMode) (cred, method, accountID string, err error) {
+	if err := CheckProviderEnabled(provider); err != nil {
+		return "", "", "", err
+	}
 	if explicit != "" {
 		return explicit, "apikey", "", nil
 	}
@@ -489,6 +535,26 @@ func resolveCredentialFull(ctx context.Context, provider, explicit string, comma
 		if v := os.Getenv("YOLO_AUTO_API_KEY"); v != "" {
 			return v, "apikey", "", nil
 		}
+	case "cheaperinference":
+		if v := os.Getenv("CHEAPER_INFERENCE_API_KEY"); v != "" {
+			return v, "apikey", "", nil
+		}
+	case "opper":
+		if v := os.Getenv("OPPER_API_KEY"); v != "" {
+			return v, "apikey", "", nil
+		}
+	case "runcrate":
+		if v := os.Getenv("RUNCRATE_API_KEY"); v != "" {
+			return v, "apikey", "", nil
+		}
+	case "cloudgpu":
+		if v := os.Getenv("CLOUDGPU_API_KEY"); v != "" {
+			return v, "apikey", "", nil
+		}
+	case "uberllm":
+		if v := os.Getenv("UBERLLM_API_KEY"); v != "" {
+			return v, "apikey", "", nil
+		}
 	case "mistral":
 		if v := os.Getenv("MISTRAL_API_KEY"); v != "" {
 			return v, "apikey", "", nil
@@ -573,11 +639,12 @@ func resolveCredentialFull(ctx context.Context, provider, explicit string, comma
 			return v, "apikey", "", nil
 		}
 	}
-	// Generic env var fallback for custom providers: normalize the
-	// provider id to a shell-friendly env var name (hyphens to
-	// underscores) and check {NAME}_API_KEY before auth.json.
-	if v := os.Getenv(normalizeCustomProviderEnvVar(provider) + "_API_KEY"); v != "" {
-		return v, "apikey", "", nil
+	if primary, shared := providerpkg.QwenTokenPlanEnvKeys(provider); primary != "" {
+		if key := firstNonEmpty(os.Getenv(primary), os.Getenv(shared)); key != "" {
+			return key, "apikey", "", nil
+		}
+	} else if key := os.Getenv(normalizeCustomProviderEnvVar(provider) + "_API_KEY"); key != "" {
+		return key, "apikey", "", nil
 	}
 	c, err := AuthStoreFor().Load()
 	if err != nil {

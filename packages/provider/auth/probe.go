@@ -102,6 +102,14 @@ func probeAPIKey(ctx context.Context, provider, key string, c *http.Client) erro
 			return err
 		}
 		req.Header.Set("authorization", "Bearer "+key)
+		// Same app-attribution headers the inference client sends. The auth
+		// package cannot import provider (that would be an import cycle), so
+		// the values are duplicated here; keep them in sync with
+		// setOpenRouterAttribution in packages/provider.
+		req.Header.Set("HTTP-Referer", "https://www.zot.sh")
+		req.Header.Set("X-OpenRouter-Title", "zot")
+		req.Header.Set("X-Title", "zot")
+		req.Header.Set("X-OpenRouter-Categories", "cli-agent")
 	case "gondola":
 		req, err = http.NewRequestWithContext(ctx, "GET", "https://api.gondola-ai.com/v1/balance", nil)
 		if err != nil {
@@ -110,6 +118,36 @@ func probeAPIKey(ctx context.Context, provider, key string, c *http.Client) erro
 		req.Header.Set("authorization", "Bearer "+key)
 	case "yolo-auto":
 		req, err = http.NewRequestWithContext(ctx, "GET", "https://yolo-auto.com/v1/models", nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("authorization", "Bearer "+key)
+	case "cheaperinference":
+		req, err = http.NewRequestWithContext(ctx, "GET", "https://api.cheaperinference.com/v1/models", nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("authorization", "Bearer "+key)
+	case "opper":
+		req, err = http.NewRequestWithContext(ctx, "GET", "https://api.opper.ai/v3/compat/models?view=recommended", nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("authorization", "Bearer "+key)
+	case "runcrate":
+		req, err = http.NewRequestWithContext(ctx, "GET", "https://api.runcrate.ai/v1/models", nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("authorization", "Bearer "+key)
+	case "cloudgpu":
+		req, err = http.NewRequestWithContext(ctx, "GET", "https://cloudgpu.app/v1/models", nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("authorization", "Bearer "+key)
+	case "uberllm":
+		req, err = http.NewRequestWithContext(ctx, "GET", "https://api.uberllm.dev/v1/models", nil)
 		if err != nil {
 			return err
 		}
@@ -192,6 +230,9 @@ func probeAPIKey(ctx context.Context, provider, key string, c *http.Client) erro
 			return err
 		}
 		req.Header.Set("authorization", "Bearer "+key)
+	case "qwen-token-plan", "qwen-token-plan-cn", "qwen-token-plan-individual", "qwen-token-plan-individual-cn":
+		// Validate by making a model request, not by assuming /models is available.
+		return nil
 	case "azure-openai-responses":
 		return nil
 	case "amazon-bedrock":

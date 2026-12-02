@@ -108,6 +108,9 @@ type View struct {
 	// any, so tool_result rendering can pick the right syntax language.
 	// Rebuilt on each Build().
 	toolPaths map[string]string
+	// shellWorkingDirs retains call-time directories, never inferred on replay.
+	shellWorkingDirs map[string]string
+	shellCWD         string // scoped to the call currently being rendered
 	// toolStartLines maps tool_use_id to the 1-indexed first line
 	// number of a `read` result, pulled from the call's offset arg.
 	// Used by renderNumberedFile to draw a line-number gutter over
@@ -119,7 +122,10 @@ type View struct {
 	// the box top edge without having to look back at the assistant
 	// message that originated the call. Rebuilt on each Build().
 	toolCallLabels  map[string]string
-	Streaming       string // current assistant text delta
+	toolSources     map[string]string // codemode source by call ID, rebuilt on Build
+	ShowReasoning   bool              // show saved readable reasoning before assistant replies
+	Reasoning       string            // bounded live reasoning tail
+	Streaming       string            // current assistant text delta
 	StreamingActive bool
 	ToolCalls       []ToolCallView // tool calls in flight or completed
 
@@ -198,9 +204,10 @@ type View struct {
 // unambiguous enough for the cache (collisions produce a stale frame,
 // not wrong data, and we recompute on invalidation anyway).
 type msgCacheKey struct {
-	hash      uint64
-	width     int
-	expandAll bool
+	hash          uint64
+	width         int
+	expandAll     bool
+	showReasoning bool
 	// turnOpen is true when the previous rendered message belongs to
 	// the same agent turn (assistant tool_use, or tool result). The
 	// header ("▍ zot") is suppressed in that case so a single turn
@@ -279,7 +286,7 @@ func (v *View) Build(width int) []string {
 // so native scrolling stays stable while a turn streams.
 func (v *View) BuildLive(width int) []string {
 	v.prepareLiveBodyHeights()
-	var out []string
+	out := RenderReasoningPreview(v.Reasoning, v.Theme, width)
 	if v.StreamingActive && strings.TrimSpace(v.Streaming) != "" {
 		const indent = "  "
 		inner := assistantBodyWidth(width - len(indent))
@@ -456,6 +463,7 @@ func (v *View) BuildWithAnchors(width int) ([]string, []MessageAnchor) {
 		}
 		out = append(out, separator)
 	}
+	out = append(out, RenderReasoningPreview(v.Reasoning, v.Theme, width)...)
 	// Only render the streaming header/body when there's actual
 	// text to show. An empty streaming block (streamOn=true,
 	// Streaming="") appears when a turn starts with a tool_use
@@ -521,6 +529,7 @@ func (v *View) refreshToolPaths() {
 	v.toolPaths = map[string]string{}
 	v.toolStartLines = map[string]int{}
 	v.toolCallLabels = map[string]string{}
+	v.toolSources = map[string]string{}
 	for _, m := range v.Messages {
 		for _, c := range m.Content {
 			if tc, ok := c.(provider.ToolCallBlock); ok {
@@ -531,6 +540,7 @@ func (v *View) refreshToolPaths() {
 					v.toolStartLines[tc.ID] = off
 				}
 				v.toolCallLabels[tc.ID] = tc.Name + " " + ShortArgs(tc.Name, tc.Arguments)
+				v.toolSources[tc.ID] = codemodeSource(tc.Name, string(tc.Arguments))
 			}
 		}
 		for _, calls := range m.NestedToolCalls() {
@@ -538,6 +548,7 @@ func (v *View) refreshToolPaths() {
 				v.toolPaths[call.ID] = pathFromToolArgs(call.Args)
 				v.toolStartLines[call.ID] = offsetFromToolArgs(call.Args)
 				v.toolCallLabels[call.ID] = call.Name + " " + ShortArgs(call.Name, call.Args)
+				v.toolSources[call.ID] = codemodeSource(call.Name, string(call.Args))
 			}
 		}
 	}
@@ -550,10 +561,18 @@ func (v *View) refreshToolPaths() {
 // shared slice is safe.
 func (v *View) renderMessageCached(m provider.Message, width int, turnOpen bool) []string {
 	key := msgCacheKey{
-		hash:      hashMessage(m),
-		width:     width,
-		expandAll: v.ExpandAll,
-		turnOpen:  turnOpen,
+		hash:          hashMessage(m),
+		width:         width,
+		expandAll:     v.ExpandAll,
+		showReasoning: v.ShowReasoning,
+		turnOpen:      turnOpen,
+	}
+	for _, content := range m.Content {
+		if result, ok := content.(provider.ToolResultBlock); ok {
+			key.hash = fnv64aWrite(key.hash, []byte(v.toolSources[result.CallID]))
+			key.hash = fnv64aWriteByte(key.hash, 0)
+			key.hash = fnv64aWrite(key.hash, []byte(v.shellWorkingDirs[result.CallID]))
+		}
 	}
 	if v.renderCache != nil {
 		if lines, ok := v.renderCache[key]; ok {
@@ -595,6 +614,8 @@ func hashMessage(m provider.Message) uint64 {
 	h = fnv64aWrite(h, []byte(m.Role))
 	h = fnv64aWriteByte(h, 0)
 	h = fnv64aWrite(h, []byte(m.Meta[provider.NestedToolCallsMetaKey]))
+	h = fnv64aWriteByte(h, 0)
+	h = fnv64aWrite(h, []byte(m.ReadableReasoning()))
 	h = fnv64aWriteByte(h, 0)
 	for _, c := range m.Content {
 		switch b := c.(type) {
@@ -728,6 +749,19 @@ func (v *View) renderMessage(m provider.Message, width int, turnOpen bool) []str
 			}
 		}
 		var bubble []string
+		flushBubble := func() {
+			if len(bubble) == 0 {
+				return
+			}
+			if v.CompactUser || v.CompactMode {
+				lines = append(lines, bubble...)
+			} else {
+				lines = append(lines, row(""))
+				lines = append(lines, bubble...)
+				lines = append(lines, row(""))
+			}
+			bubble = nil
+		}
 		for _, c := range m.Content {
 			switch b := c.(type) {
 			case provider.TextBlock:
@@ -738,20 +772,14 @@ func (v *View) renderMessage(m provider.Message, width int, turnOpen bool) []str
 					}
 				}
 			case provider.ImageBlock:
-				bubble = append(bubble, row(fmt.Sprintf("[image %s, %d bytes]", b.MimeType, len(b.Data))))
+				// Graphics occupy only their thumbnail rectangle. Keep them
+				// outside text bubbles so padding and captions do not paint
+				// a full-width background around a small image.
+				flushBubble()
+				lines = append(lines, v.RenderImagePreview(b, width, 10)...)
 			}
 		}
-		if len(bubble) > 0 {
-			if v.CompactUser || v.CompactMode {
-				// No tinted padding rows in compact mode; the inter-message
-				// blank from Build() already gives the turn breathing room.
-				lines = append(lines, bubble...)
-			} else {
-				lines = append(lines, row(""))
-				lines = append(lines, bubble...)
-				lines = append(lines, row(""))
-			}
-		}
+		flushBubble()
 	case provider.RoleAssistant:
 		// Assistant rows: no speaker label either. Prose still gets a
 		// small left indent so it visually aligns with tool box body
@@ -759,6 +787,9 @@ func (v *View) renderMessage(m provider.Message, width int, turnOpen bool) []str
 		_ = turnOpen
 		const indent = "  "
 		inner := assistantBodyWidth(width - len(indent))
+		if v.ShowReasoning {
+			lines = append(lines, renderReasoningSummary(m.ReadableReasoning(), v.Theme, width)...)
+		}
 		for _, c := range m.Content {
 			switch b := c.(type) {
 			case provider.TextBlock:
@@ -781,6 +812,7 @@ func (v *View) renderMessage(m provider.Message, width int, turnOpen bool) []str
 		nested := m.NestedToolCalls()
 		for _, c := range m.Content {
 			if tr, ok := c.(provider.ToolResultBlock); ok {
+				view := v.forShellCall(tr.CallID)
 				color := v.Theme.ToolOut
 				if tr.IsError {
 					color = v.Theme.Error
@@ -806,7 +838,7 @@ func (v *View) renderMessage(m provider.Message, width int, turnOpen bool) []str
 				// in one assistant message render as N adjacent boxes
 				// instead of stacking unclosed top edges.
 				if v.CollapseToolCall && !v.ExpandAll {
-					body := v.renderToolResultContent(tr.Content, width, color, path, startLine)
+					body := view.renderToolResultContent(tr.Content, width, color, path, startLine)
 					lines = append(lines, v.renderCollapsedTool(label, body, width, tr.IsError)...)
 					lines = append(lines, v.renderNestedToolCalls(nested[tr.CallID], width)...)
 					continue
@@ -819,7 +851,7 @@ func (v *View) renderMessage(m provider.Message, width int, turnOpen bool) []str
 					if tr.IsError {
 						lines = append(lines, toolBodyLine(v.Theme, v.Theme.FG256(color, "  error"), width, v.CompactMode))
 					}
-					for _, line := range v.renderToolResultContent(tr.Content, width, color, path, startLine) {
+					for _, line := range view.renderToolResultWithSource(tr.Content, width, color, path, startLine, v.toolSources[tr.CallID]) {
 						_, stripped := parseImageFootprint(line)
 						lines = append(lines, toolBodyLine(v.Theme, stripped, width, v.CompactMode))
 					}
@@ -834,7 +866,7 @@ func (v *View) renderMessage(m provider.Message, width int, turnOpen bool) []str
 				if tr.IsError {
 					lines = append(lines, toolBoxSide(v.Theme, v.Theme.FG256(color, "  error"), width))
 				}
-				for _, line := range v.renderToolResultContent(tr.Content, width, color, path, startLine) {
+				for _, line := range view.renderToolResultWithSource(tr.Content, width, color, path, startLine, v.toolSources[tr.CallID]) {
 					// Image-footprint rows (the escape row, the blank
 					// reservation rows beneath it, and the gap row
 					// before the metadata caption) are tagged with the
@@ -869,6 +901,7 @@ func (v *View) RenderToolCall(tc ToolCallView, width int) []string {
 }
 
 func (v *View) renderToolCall(tc ToolCallView, width int) []string {
+	v = v.forShellCall(tc.ID)
 	var lines []string
 
 	// Header label. While the call is still streaming, prefer the
@@ -876,6 +909,9 @@ func (v *View) renderToolCall(tc ToolCallView, width int) []string {
 	// the target file as soon as it's known, even before the full
 	// JSON arrived.
 	arg := tc.Args
+	if source := codemodeSource(tc.Name, tc.RawJSONBuf); source != "" {
+		arg = codemodeSummary(source)
+	}
 	if arg == "" && tc.LivePath != "" {
 		arg = tc.LivePath
 	}
@@ -890,11 +926,13 @@ func (v *View) renderToolCall(tc ToolCallView, width int) []string {
 			bodyText = tc.Progress
 		}
 		var body []string
-		if bodyText != "" {
-			color := v.Theme.ToolOut
-			if tc.Error {
-				color = v.Theme.Error
-			}
+		color := v.Theme.ToolOut
+		if tc.Error {
+			color = v.Theme.Error
+		}
+		if tc.Name == "codemode" && (tc.Done || bodyText != "" || len(tc.ResultContent) > 0) {
+			body = v.renderToolCallResult(tc, bodyText, width, color)
+		} else if bodyText != "" {
 			bodyWidth := toolBoxBodyRenderWidth(width)
 			if v.FlatTools || v.CompactMode {
 				bodyWidth = flatToolBodyRenderWidth(width)
@@ -919,7 +957,7 @@ func (v *View) renderToolCall(tc ToolCallView, width int) []string {
 	// tool_use JSON before zot has executed the tool, so keying this on
 	// tc.Streaming makes write/edit boxes collapse for a moment between
 	// EvToolUseEnd and confirmation or EvToolResult.
-	if tc.Preview == "" && tc.Result == "" && tc.Progress == "" {
+	if tc.Preview == "" && tc.Result == "" && tc.Progress == "" && (!tc.Done || tc.Name != "codemode") {
 		if body := v.renderLiveToolBody(tc, width); len(body) > 0 {
 			// Pad the live preview up to the call's high-water height so
 			// it never shrinks mid-stream (e.g. between edit 1 and the
@@ -971,7 +1009,7 @@ func (v *View) renderToolCall(tc ToolCallView, width int) []string {
 	// Finished tool call with no body: just the labelled top edge
 	// directly closed by the bottom. Avoids a blank interior row
 	// for no-output tools.
-	if bodyText == "" && len(tc.ResultContent) == 0 {
+	if bodyText == "" && len(tc.ResultContent) == 0 && codemodeSource(tc.Name, tc.RawJSONBuf) == "" {
 		if v.FlatTools || v.CompactMode {
 			if v.CompactMode {
 				lines = append(lines, compactToolBlank(v.Theme, width))
@@ -1029,6 +1067,13 @@ func (v *View) renderToolCall(tc ToolCallView, width int) []string {
 
 // renderToolCallResult preserves per-block display hints in completed live calls.
 func (v *View) renderToolCallResult(tc ToolCallView, text string, width, color int) []string {
+	if source := codemodeSource(tc.Name, tc.RawJSONBuf); source != "" {
+		blocks := tc.ResultContent
+		if len(blocks) == 0 && text != "" {
+			blocks = []provider.Content{provider.TextBlock{Text: text}}
+		}
+		return v.renderToolResultWithSource(blocks, width, color, tc.LivePath, 1, source)
+	}
 	if len(tc.ResultContent) > 0 {
 		return v.renderToolResultContent(tc.ResultContent, width, color, tc.LivePath, 1)
 	}
@@ -1056,6 +1101,7 @@ func (v *View) renderLiveToolResult(text string, width, color int, sourcePath st
 //     the user can see which of a multi-edit batch is in progress.
 //   - bash:  shows the full command as soon as the JSON args are known,
 //     before stdout/stderr has arrived, so long-running commands are legible.
+//   - codemode: shows the partial code field as highlighted JavaScript.
 //
 // Anything else returns nil and only the tool-call header shows.
 func (v *View) renderLiveToolBody(tc ToolCallView, width int) []string {
@@ -1066,6 +1112,8 @@ func (v *View) renderLiveToolBody(tc ToolCallView, width int) []string {
 // can select their preview before applying borders or background padding.
 func (v *View) renderLiveToolContent(tc ToolCallView, width int) []string {
 	switch tc.Name {
+	case "codemode":
+		return v.renderCodemodeSource(codemodeSource(tc.Name, tc.RawJSONBuf), width)
 	case "write", "Write":
 		partial, ok, _ := ExtractPartialStringField(tc.RawJSONBuf, "content")
 		if !ok || partial == "" {
@@ -1116,7 +1164,11 @@ func (v *View) renderLiveShellCommand(command string, width int, promptText stri
 		if wrapWidth < 10 {
 			wrapWidth = 10
 		}
-		for j, wrapped := range wrapANSILine(v.Theme.FG256(v.Theme.ToolOut, line), wrapWidth) {
+		styled := v.Theme.FG256(v.Theme.ToolOut, line)
+		if i == 0 && promptText == "$ " {
+			styled = v.styleShellCommand(line, v.Theme.ToolOut)
+		}
+		for j, wrapped := range wrapANSILine(styled, wrapWidth) {
 			prefix := firstPrefix
 			if j > 0 {
 				prefix = contPrefix
@@ -1599,6 +1651,10 @@ func trimLeadingSpaces(s string, n int) string {
 // inline when the terminal supports a protocol, else as a text
 // placeholder with dimensions.
 func (v *View) renderToolResultContent(blocks []provider.Content, width, color int, sourcePath string, startLine int) []string {
+	return v.renderToolResultWithSource(blocks, width, color, sourcePath, startLine, "")
+}
+
+func (v *View) renderToolResultWithSource(blocks []provider.Content, width, color int, sourcePath string, startLine int, source string) []string {
 	var body []string
 	hasImage := false
 	for _, b := range blocks {
@@ -1619,6 +1675,21 @@ func (v *View) renderToolResultContent(blocks []provider.Content, width, color i
 			hasImage = true
 			body = append(body, v.renderImageBlock(bb, width)...)
 		}
+	}
+	// Fully collapsed calls retain their result preview rather than the last
+	// source line. ExpandAll restores both sections.
+	if source != "" && (!v.CollapseToolCall || v.ExpandAll) {
+		if len(body) > 0 {
+			body = append(body, "")
+		}
+		bodyWidth := toolBoxBodyRenderWidth(width)
+		if v.FlatTools || v.CompactMode {
+			bodyWidth = flatToolBodyRenderWidth(width)
+		}
+		for _, line := range wrapANSILine(v.Theme.FG256(v.Theme.Muted, "Script (JavaScript)"), max(1, bodyWidth-4)) {
+			body = append(body, "    "+line)
+		}
+		body = append(body, v.renderCodemodeSource(source, width)...)
 	}
 	return v.collapseToolBody(body, hasImage)
 }
@@ -1886,6 +1957,10 @@ func wrapCodeLine(line string, width int) []string {
 // content from being drawn on top of the image, we pad with blank rows
 // so the image's real footprint is reflected in the frame height.
 func (v *View) renderImageBlock(b provider.ImageBlock, width int) []string {
+	return v.renderImageBlockSized(b, width, 20)
+}
+
+func (v *View) renderImageBlockSized(b provider.ImageBlock, width, maxRows int) []string {
 	w, h := ImageDimensions(b.Data)
 	kb := len(b.Data) / 1024
 	// Four-space indent matches every other tool-output row
@@ -1897,15 +1972,14 @@ func (v *View) renderImageBlock(b provider.ImageBlock, width int) []string {
 	if v.ImageProto != ImageProtocolNone {
 		// Clamp rendered width so the image never overflows the chat
 		// column. Subtract a 4-cell indent for the tool result block,
-		// cap at 60 cells, floor at 10.
+		// cap at 60 cells, and use text if the indent cannot fit.
 		cells := width - 4
 		if cells > 60 {
 			cells = 60
 		}
-		if cells < 10 {
-			cells = 10
+		if cells < 1 {
+			return []string{v.Theme.FG256(v.Theme.Muted, info)}
 		}
-		const maxRows = 20
 		if seq := RenderInlineImageScaled(v.ImageProto, b.Data, b.MimeType, cells, maxRows); seq != "" {
 			rows, actualCells := InlineImageFootprint(b.Data, cells, maxRows)
 			if rows < 1 {
@@ -2058,11 +2132,18 @@ func (v *View) renderBashResult(lines []string, width, defaultColor int) []strin
 	for i, l := range lines {
 		switch {
 		case i == 0 && strings.HasPrefix(l, "$ "):
-			// Style the $ and the command text in accent. No
-			// further processing / wrapping so the shell-style
-			// prompt reads at a glance.
-			for _, w := range wrapLine(l, width-4, "    ") {
-				out = append(out, "    "+v.Theme.FG256(v.Theme.Accent, w))
+			command := strings.TrimPrefix(l, "$ ")
+			if redundantCDPrefix(command, v.shellCWD) == 0 {
+				for _, w := range wrapLine(l, width-4, "    ") {
+					out = append(out, "    "+v.Theme.FG256(v.Theme.Accent, w))
+				}
+				continue
+			}
+			// Keep the prompt in accent and mute a redundant cd prefix.
+			// Wrap after styling so foreground colors survive narrow rows.
+			styled := v.Theme.FG256(v.Theme.Accent, "$ ") + v.styleShellCommand(command, v.Theme.Accent)
+			for _, w := range wrapANSILine(styled, max(1, width-4)) {
+				out = append(out, "    "+w)
 			}
 		case i == footerIdx:
 			for _, w := range wrapLine(l, width-4, "    ") {
@@ -2382,6 +2463,9 @@ func toolArgWidth() int {
 // call is announced, so the live overlay's header matches what
 // the finalised transcript will later render.
 func ShortArgs(tool string, raw json.RawMessage) string {
+	if tool == "codemode" {
+		return codemodeSummary(codemodeSource(tool, string(raw)))
+	}
 	width := toolArgWidth()
 	var v any
 	if err := json.Unmarshal(raw, &v); err != nil {
@@ -2566,6 +2650,13 @@ type StatusBarParams struct {
 	// context percentage so it's clear where the spinner is coming from.
 	AutoCompacting bool
 
+	// Compactions counts successful compactions since the last user turn.
+	Compactions int
+	// CompactionFallbacks counts in-place operations that attempted side recovery.
+	CompactionFallbacks int
+	// FailedCompactions counts terminal failures, excluding cancellation.
+	FailedCompactions int
+
 	// Telegram true when the telegram bridge is connected. Adds a
 	// small "- tg -" tag to the cwd line so the user can tell at a
 	// glance that dms are being mirrored into this session.
@@ -2635,6 +2726,20 @@ func StatusBar(p StatusBarParams) []string {
 			ctx += " (auto)"
 		}
 		stats = append(stats, th.FG256(ctxColor, ctx))
+	}
+
+	if p.Compactions > 0 || p.CompactionFallbacks > 0 || p.FailedCompactions > 0 {
+		compact := fmt.Sprintf("compactions: %d", p.Compactions)
+		if p.CompactionFallbacks > 0 {
+			compact += fmt.Sprintf(", %d side fallback", p.CompactionFallbacks)
+			if p.CompactionFallbacks > 1 {
+				compact += "s"
+			}
+		}
+		if p.FailedCompactions > 0 {
+			compact += fmt.Sprintf(", %d failed", p.FailedCompactions)
+		}
+		stats = append(stats, compact)
 	}
 
 	// Layout uses exactly 2 spaces of horizontal padding everywhere:
@@ -2753,13 +2858,20 @@ func StatusBar(p StatusBarParams) []string {
 }
 
 func appendWrappedStatusLines(lines []string, th Theme, pad, modelText, reasoningText, statsText string, cols int) []string {
+	var statsLines []string
+	if statsText != "" {
+		width := visibleWidth(statsText)
+		if cols > 0 {
+			width = max(1, cols-visibleWidth(pad))
+		}
+		for _, line := range WrapStyledANSILine(statsText, width) {
+			statsLines = append(statsLines, pad+th.FG256(th.Muted, line))
+		}
+	}
 	modelLine := pad + th.FG256(th.Muted, modelText)
 	if reasoningText == "" {
 		lines = append(lines, modelLine)
-		if statsText != "" {
-			lines = append(lines, pad+th.FG256(th.Muted, statsText))
-		}
-		return lines
+		return append(lines, statsLines...)
 	}
 
 	modelReasoningPlain := pad + modelText + pad + reasoningText
@@ -2770,10 +2882,7 @@ func appendWrappedStatusLines(lines []string, th Theme, pad, modelText, reasonin
 		lines = append(lines, modelLine)
 		lines = append(lines, pad+th.FG256(reasoningColor, reasoningText))
 	}
-	if statsText != "" {
-		lines = append(lines, pad+th.FG256(th.Muted, statsText))
-	}
-	return lines
+	return append(lines, statsLines...)
 }
 
 func reasoningStatusColor(th Theme, reasoningText string) int {

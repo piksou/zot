@@ -19,6 +19,31 @@ const openaiDefaultBaseURL = "https://api.openai.com"
 // "/v1" or Z.AI's "/v4".
 var versionSegmentSuffix = regexp.MustCompile(`/v\d+$`)
 
+// openCodeSessionHeader is the routing/caching header OpenCode Go requires.
+// See https://opencode.ai/docs/go/#where-can-i-use-it
+const openCodeSessionHeader = "x-opencode-session"
+
+// setOpenCodeSessionHeader stamps the conversation id onto requests for
+// providers that require it (currently opencode-go). Other providers ignore
+// req.SessionID here, mirroring how buildRequest only forwards it to
+// OpenRouter. Empty session ids send nothing.
+func setOpenCodeSessionHeader(httpReq *http.Request, providerName, sessionID string) {
+	if providerName != "opencode-go" || sessionID == "" {
+		return
+	}
+	httpReq.Header.Set(openCodeSessionHeader, sessionID)
+}
+
+// setAttributionHeaders identifies zot to gateways that rank or classify
+// calling apps. Only OpenRouter documents support for these headers, so they
+// are sent when either the provider name or the endpoint itself is OpenRouter.
+func (c *openaiClient) setAttributionHeaders(httpReq *http.Request) {
+	if c.Name() != "openrouter" && !isOpenRouterURL(httpReq.URL) {
+		return
+	}
+	setOpenRouterAttribution(httpReq)
+}
+
 // chatCompletionsURL builds the chat-completions endpoint for an
 // OpenAI-compatible base URL. A base that already carries an API
 // version segment gets "/chat/completions" appended directly; a bare
@@ -192,28 +217,38 @@ type oaiRequest struct {
 	MaxTokens        *int              `json:"max_tokens,omitempty"`
 	MaxCompletionTok *int              `json:"max_completion_tokens,omitempty"`
 	ReasoningEffort  string            `json:"reasoning_effort,omitempty"`
+	EnableThinking   *bool             `json:"enable_thinking,omitempty"`
+	Thinking         *anthThinking     `json:"thinking,omitempty"`
 	SessionID        string            `json:"session_id,omitempty"`
 	MaxToolCalls     int               `json:"max_tool_calls,omitempty"`
 }
 
 // ---- request building ----
 
-func (c *openaiClient) buildRequest(req Request) (*oaiRequest, error) {
-	// The OpenAI wire client is shared by many providers, so prefer its own
-	// provider namespace before falling back to a provider-agnostic lookup.
-	m, err := FindModel(c.Name(), req.Model)
-	if err != nil {
-		m, err = FindModel("", req.Model)
+// modelMetadata keeps request building and stream parsing on the same catalog
+// entry, including when provider discovery has not completed yet.
+func (c *openaiClient) modelMetadata(id string) Model {
+	if m, err := FindModel(c.Name(), id); err == nil {
+		return m
 	}
-	if err != nil {
-		// Unknown model: use sensible defaults so local/custom
-		// models still work without a catalog entry.
-		m = Model{
-			ID:            req.Model,
-			ContextWindow: 32768,
-			MaxOutput:     8192,
+	if c.Name() == "cloudgpu" {
+		// Bare CloudGPU IDs can collide with other providers. Their metadata
+		// does not describe this endpoint's supported wire fields or limits.
+		return Model{
+			Provider: c.Name(), ID: id,
+			ContextWindow: customDiscoveryContextWindow,
+			MaxOutput:     customDiscoveryMaxOutput,
 		}
 	}
+	if m, err := FindModel("", id); err == nil {
+		return m
+	}
+	// Unknown local/custom models retain the shared client's defaults.
+	return Model{ID: id, ContextWindow: 32768, MaxOutput: 8192}
+}
+
+func (c *openaiClient) buildRequest(req Request) (*oaiRequest, error) {
+	m := c.modelMetadata(req.Model)
 	reasoning := ClampReasoningForModel(m, req.Reasoning)
 	out := &oaiRequest{
 		Model:         req.Model,
@@ -230,6 +265,13 @@ func (c *openaiClient) buildRequest(req Request) (*oaiRequest, error) {
 		}
 	}
 
+	if (c.Name() == "minimax" || c.Name() == "minimax-cn") && m.ID == "MiniMax-M3" {
+		mode := "adaptive"
+		if reasoning == "" {
+			mode = "disabled"
+		}
+		out.Thinking = &anthThinking{Type: mode}
+	}
 	maxTok := req.MaxTokens
 	if maxTok <= 0 {
 		maxTok = m.MaxOutput
@@ -271,7 +313,18 @@ func (c *openaiClient) buildRequest(req Request) (*oaiRequest, error) {
 			maxTok = clamped
 		}
 	}
-	if m.Reasoning {
+	if _, ok := qwenTokenPlans[c.Name()]; ok {
+		if m.Reasoning {
+			enabled := reasoning != ""
+			out.EnableThinking = &enabled
+			if enabled && len(qwenTokenPlanEfforts(m.ID)) > 0 {
+				out.ReasoningEffort = reasoning
+			}
+		}
+		if maxTok > 0 {
+			out.MaxTokens = &maxTok
+		}
+	} else if m.Reasoning {
 		if maxTok > 0 {
 			out.MaxCompletionTok = &maxTok
 		}
@@ -294,6 +347,11 @@ func (c *openaiClient) buildRequest(req Request) (*oaiRequest, error) {
 		if c.Name() == "yolo-auto" && effort == "minimum" {
 			// The advertised wire value is minimal, not zot's UI spelling.
 			effort = "minimal"
+		}
+		if miniMaxFlash(m) {
+			effort = reasoning // Preserve xhigh/max; Flash does not accept none.
+		} else if miniMaxTextID(m) == "minimax-m3" {
+			effort = "" // M3 does not implement Flash's effort control.
 		}
 		if effort != "" {
 			out.ReasoningEffort = effort
@@ -619,16 +677,33 @@ func (c *openaiClient) Stream(ctx context.Context, req Request) (<-chan Event, e
 		for k, v := range c.headers {
 			httpReq.Header.Set(k, v)
 		}
+		setOpenCodeSessionHeader(httpReq, c.Name(), req.SessionID)
+		c.setAttributionHeaders(httpReq)
 		return httpReq, nil
 	}
 
-	resp, err := doStreamWithRetry(ctx, c.http, newReq)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", c.Name(), err)
-	}
-	if resp.StatusCode != http.StatusOK {
+	var resp *http.Response
+	for attempt := 0; ; attempt++ {
+		resp, err = doStreamWithRetry(ctx, c.http, newReq)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", c.Name(), err)
+		}
+		if resp.StatusCode == http.StatusOK {
+			break
+		}
 		b, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
+		// LM Studio and other local APIs can reject valid PNG/WebP data
+		// URLs as invalid base64. Retry this specific pre-stream rejection
+		// once with actual JPEG bytes, including images from old sessions.
+		if attempt == 0 && ctx.Err() == nil && resp.StatusCode == http.StatusBadRequest &&
+			strings.Contains(string(b), "'url' field must be a base64 encoded image") && wire.retryImagesAsJPEG() {
+			body, err = json.Marshal(wire)
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
 		return nil, fmt.Errorf("%s: http %d: %s", c.Name(), resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 
@@ -641,10 +716,7 @@ func (c *openaiClient) runStream(ctx context.Context, resp *http.Response, req R
 	defer close(out)
 	defer resp.Body.Close()
 
-	model, err := FindModel(c.Name(), req.Model)
-	if err != nil {
-		model, _ = FindModel("", req.Model)
-	}
+	model := c.modelMetadata(req.Model)
 	grammar := grammarTools(req.Tools, supportsGrammarTools(model, c.Name(), false))
 	out <- EventStart{Model: req.Model, Provider: c.Name()}
 
@@ -806,6 +878,7 @@ func (c *openaiClient) runStream(ctx context.Context, resp *http.Response, req R
 			for _, ch := range chunk.Choices {
 				if ch.Delta.ReasoningContent != "" {
 					reasoningBuf.WriteString(ch.Delta.ReasoningContent)
+					out <- EventReasoningDelta{Delta: ch.Delta.ReasoningContent}
 				}
 				if ch.Delta.Content != "" {
 					appendText(ch.Delta.Content)

@@ -364,19 +364,24 @@ func normalizeBedrockToolResults(msgs []Message) []Message {
 // model with a write price in the catalog supports cachePoint markers.
 // Nova models use automatic caching and don't need explicit markers.
 func bedrockModelSupportsCaching(modelID string) bool {
-	// Strip geo prefix (us./eu./apac./au./global.) before catalog lookup.
+	if m, err := FindModel("amazon-bedrock", modelID); err == nil {
+		return m.PriceCacheWrite > 0
+	}
+	// Some catalog entries are geo-prefix-only (e.g. global.amazon.ergo-1.0),
+	// so the bare ID is tried after the full ID.
+	stripped := modelID
 	for _, p := range bedrockGeoPrefixes {
-		if strings.HasPrefix(modelID, p+".") {
-			modelID = modelID[len(p)+1:]
+		if strings.HasPrefix(stripped, p+".") {
+			stripped = stripped[len(p)+1:]
 			break
 		}
 	}
-	if m, err := FindModel("amazon-bedrock", modelID); err == nil {
+	if m, err := FindModel("amazon-bedrock", stripped); err == nil {
 		return m.PriceCacheWrite > 0
 	}
 	// Unknown model: enable for Anthropic Claude families — cachePoint is
 	// silently ignored by the API if the model doesn't support it.
-	return strings.HasPrefix(modelID, "anthropic.claude-")
+	return strings.HasPrefix(stripped, "anthropic.claude-")
 }
 
 // bedrockMessagesHaveToolBlocks reports whether any message in msgs
@@ -447,6 +452,18 @@ func (c *bedrockClient) buildRequest(req Request) (*bedrockRequest, error) {
 			switch v := c.(type) {
 			case TextBlock:
 				bm.Content = append(bm.Content, map[string]interface{}{"text": v.Text})
+			case ReasoningBlock:
+				// Only replay reasoning captured from Converse, never another protocol.
+				switch v.ID {
+				case bedrockReasoningID:
+					bm.Content = append(bm.Content, map[string]interface{}{
+						"reasoningContent": map[string]interface{}{"reasoningText": map[string]string{"text": v.Summary, "signature": v.Encrypted}},
+					})
+				case bedrockRedactedReasoningID:
+					bm.Content = append(bm.Content, map[string]interface{}{
+						"reasoningContent": map[string]interface{}{"redactedContent": v.Encrypted},
+					})
+				}
 			case ToolCallBlock:
 				var input map[string]interface{}
 				_ = json.Unmarshal(v.Arguments, &input)
@@ -585,9 +602,9 @@ func resolveBedrockInferenceProfileID(modelID, region string) string {
 	if bedrockHasGeoPrefix(modelID) {
 		return modelID
 	}
-	// Opus 5 is exposed for on-demand throughput through the global
-	// inference profile rather than a region-specific profile.
-	if modelID == "anthropic.claude-opus-5" {
+	// Opus 5 and Ergo-1.0 default to their global inference profiles.
+	// Ergo also has a US profile, which callers can select explicitly.
+	if modelID == "anthropic.claude-opus-5" || modelID == "amazon.ergo-1.0" {
 		return "global." + modelID
 	}
 	// These models have no APAC profile. Preserve geographic routing where
@@ -782,7 +799,12 @@ func (c *bedrockClient) runStream(ctx context.Context, resp *http.Response, req 
 			var d struct {
 				ContentBlockIndex int `json:"contentBlockIndex"`
 				Delta             struct {
-					Text    string `json:"text"`
+					Text             string `json:"text"`
+					ReasoningContent *struct {
+						Text            string `json:"text"`
+						Signature       string `json:"signature"`
+						RedactedContent []byte `json:"redactedContent"`
+					} `json:"reasoningContent"`
 					ToolUse *struct {
 						Input string `json:"input"`
 					} `json:"toolUse"`
@@ -799,6 +821,14 @@ func (c *bedrockClient) runStream(ctx context.Context, resp *http.Response, req 
 			if d.Delta.Text != "" {
 				st.text.WriteString(d.Delta.Text)
 				out <- EventTextDelta{Delta: d.Delta.Text}
+			}
+			if r := d.Delta.ReasoningContent; r != nil {
+				st.reasoning.WriteString(r.Text)
+				st.signature.WriteString(r.Signature)
+				st.redacted = append(st.redacted, r.RedactedContent...)
+				if r.Text != "" {
+					out <- EventReasoningDelta{Delta: r.Text}
+				}
 			}
 			if d.Delta.ToolUse != nil && d.Delta.ToolUse.Input != "" {
 				st.toolArgs.WriteString(d.Delta.ToolUse.Input)
@@ -824,6 +854,10 @@ func (c *bedrockClient) runStream(ctx context.Context, resp *http.Response, req 
 					ID: st.toolID, Name: st.toolName, Arguments: json.RawMessage(args),
 				})
 				out <- EventToolEnd{ID: st.toolID}
+			} else if st.reasoning.Len() > 0 || st.signature.Len() > 0 {
+				finalMsg.Content = append(finalMsg.Content, ReasoningBlock{ID: bedrockReasoningID, Summary: st.reasoning.String(), Encrypted: st.signature.String()})
+			} else if len(st.redacted) > 0 {
+				finalMsg.Content = append(finalMsg.Content, ReasoningBlock{ID: bedrockRedactedReasoningID, Encrypted: base64.StdEncoding.EncodeToString(st.redacted)})
 			} else if st.text.Len() > 0 {
 				finalMsg.Content = append(finalMsg.Content, TextBlock{Text: st.text.String()})
 			}
@@ -866,7 +900,13 @@ func (c *bedrockClient) runStream(ctx context.Context, resp *http.Response, req 
 	out <- EventDone{Stop: stop, Message: finalMsg}
 }
 
+const bedrockReasoningID = "amazon-bedrock-reasoning"
+const bedrockRedactedReasoningID = "amazon-bedrock-redacted"
+
 type bedrockBlockState struct {
+	reasoning strings.Builder
+	signature strings.Builder
+	redacted  []byte
 	isToolUse bool
 	toolID    string
 	toolName  string

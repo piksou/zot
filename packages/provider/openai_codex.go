@@ -163,7 +163,8 @@ type codexTool struct {
 }
 
 type codexReasoningConfig struct {
-	Effort string `json:"effort,omitempty"`
+	Effort  string `json:"effort,omitempty"`
+	Summary string `json:"summary,omitempty"`
 }
 
 type codexRequest struct {
@@ -186,6 +187,9 @@ func (c *codexClient) findModel(id string) (Model, error) {
 	if c.providerName != "" && c.providerName != "openai-codex" {
 		if m, err := FindModel(c.providerName, id); err == nil {
 			return m, nil
+		}
+		if c.providerName == "xai" {
+			return UnlistedXAIModel(id), nil
 		}
 	}
 	if m, err := FindModel("openai-codex", id); err == nil {
@@ -214,8 +218,11 @@ func (c *codexClient) buildRequest(req Request) (*codexRequest, error) {
 		if hasReasoningLevelOverride(m, req.Reasoning) {
 			effort = reasoning
 		}
-		if effort != "" {
+		if effort != "" || req.StreamReasoning {
 			body.Reasoning = &codexReasoningConfig{Effort: effort}
+			if req.StreamReasoning {
+				body.Reasoning.Summary = "auto"
+			}
 		}
 	}
 	grammar := grammarTools(req.Tools, supportsGrammarTools(m, c.grammarProvider(), true))
@@ -252,7 +259,8 @@ func (c *codexClient) buildRequest(req Request) (*codexRequest, error) {
 
 	msgIdx := 0
 	req.Messages = RepairOrphanedToolResults(req.Messages)
-	for _, msg := range req.Messages {
+	var toolImages []any
+	for msgIndex, msg := range req.Messages {
 		switch msg.Role {
 		case RoleUser:
 			content := []any{}
@@ -281,6 +289,10 @@ func (c *codexClient) buildRequest(req Request) (*codexRequest, error) {
 			for _, c := range msg.Content {
 				switch v := c.(type) {
 				case ReasoningBlock:
+					// Foreign protocol signatures and replay IDs are not Responses items.
+					if v.ID == miniMaxThinkingID || v.ID == bedrockReasoningID || v.ID == bedrockRedactedReasoningID {
+						continue
+					}
 					item := codexReasoningItem{
 						Type:             "reasoning",
 						ID:               v.ID,
@@ -338,15 +350,12 @@ func (c *codexClient) buildRequest(req Request) (*codexRequest, error) {
 							text.WriteString(v.Text)
 						case ImageBlock:
 							imageCount++
+							url := "data:" + v.MimeType + ";base64," + base64.StdEncoding.EncodeToString(v.Data)
+							toolImages = append(toolImages, codexInputImage{Type: "input_image", Detail: "auto", ImageURL: url})
 						}
 					}
-					// The Responses API function_call_output only carries a
-					// string, so image bytes cannot ride along here. The agent
-					// loop mirrors any tool-result images into the following
-					// user message (which this client does serialize as
-					// input_image). Leave a short text note so an image-only
-					// result is not an empty output the API may reject, and so
-					// the model knows the image arrives next.
+					// Leave a text placeholder for image-only results. The
+					// images are sent separately after the tool outputs.
 					out := text.String()
 					if out == "" && imageCount > 0 {
 						if imageCount == 1 {
@@ -367,6 +376,17 @@ func (c *codexClient) buildRequest(req Request) (*codexRequest, error) {
 					})
 				}
 			}
+			// Keep all consecutive tool outputs together before delivering images.
+			next := msgIndex + 1
+			if next < len(req.Messages) && req.Messages[next].Role == RoleTool {
+				continue
+			}
+			hasMirror := next < len(req.Messages) && isOpenAIToolImageMirror(req.Messages[next])
+			if len(toolImages) > 0 && !hasMirror {
+				content := append([]any{codexInputText{Type: "input_text", Text: "Tool output included the following image content:"}}, toolImages...)
+				body.Input = append(body.Input, codexInputMessage{Role: "user", Content: content})
+			}
+			toolImages = nil
 		}
 	}
 
@@ -435,6 +455,12 @@ func (c *codexClient) Stream(ctx context.Context, req Request) (<-chan Event, er
 			httpReq.Header.Set("authorization", "Bearer "+c.token)
 			httpReq.Header.Set("chatgpt-account-id", c.accountID)
 			httpReq.Header.Set("openai-beta", "responses=experimental")
+			// NB: c.Name() is always "openai-codex"; the renamed provider
+			// (e.g. opencode-go) lives in c.providerName.
+			setOpenCodeSessionHeader(httpReq, c.providerName, req.SessionID)
+			if isOpenRouterURL(httpReq.URL) {
+				setOpenRouterAttribution(httpReq)
+			}
 			if codexSessionID != "" {
 				httpReq.Header.Set("session-id", codexSessionID)
 				httpReq.Header.Set("x-client-request-id", codexSessionID)
@@ -671,6 +697,7 @@ func (c *codexClient) runStream(ctx context.Context, resp *http.Response, req Re
 				_ = json.Unmarshal([]byte(ev.Data), &p)
 				if it, ok := items[p.OutputIndex]; ok && it.kind == "reasoning" {
 					it.summary.WriteString(p.Delta)
+					out <- EventReasoningDelta{Delta: p.Delta}
 				}
 			case "response.reasoning_summary_text.done":
 				// summary text already accumulated via deltas

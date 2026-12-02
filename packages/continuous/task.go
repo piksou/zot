@@ -184,12 +184,15 @@ type TaskContext struct {
 	inv *taskInvocation
 }
 
+type workerSlotKey struct{}
+
 // taskInvocation tracks the committed record an invocation last wrote, so
 // task-scoped commits are fenced on it and runOnce continues from it.
 type taskInvocation struct {
 	s    *TaskScheduler
 	mu   sync.Mutex
 	task Task
+	slot string
 }
 
 func (inv *taskInvocation) current() Task {
@@ -384,7 +387,7 @@ func (r *Runtime) AbortTask(ctx context.Context, id string, includeBackground bo
 			if t.State == "terminal" {
 				return nil
 			}
-			children, err := snap.Page("task-owner/"+id+"/", "", 1000)
+			children, err := storage.Page(context.Background(), snap, "task-owner/"+id+"/", "", 1000)
 			if err != nil {
 				return err
 			}
@@ -436,7 +439,7 @@ func (r *Runtime) Tasks(ctx context.Context, conversationID string) ([]Task, err
 	if err != nil {
 		return nil, err
 	}
-	rows, err := snap.Page("task-conversation/"+conversationID+"/", "", 1000)
+	rows, err := storage.Page(context.Background(), snap, "task-conversation/"+conversationID+"/", "", 1000)
 	if err != nil {
 		return nil, err
 	}
@@ -481,6 +484,10 @@ type TaskScheduler struct {
 	// Two schedulers on one store are safe, since every invocation is
 	// reserved by a fenced commit, but a filter keeps them apart.
 	Filter func(storage.Snapshot, Task) bool
+	// FilterContext is the checked form of Filter. A returned error stops
+	// the tick, so a failed storage read never drops or admits a task.
+	// When both are set, a task must pass both.
+	FilterContext func(context.Context, storage.Snapshot, Task) (bool, error)
 	// Prepare runs at the start of every Tick, before tasks are selected.
 	// It returns how many commits it made. The built-in executor uses
 	// it to admit queued inputs into new generation chains.
@@ -489,18 +496,26 @@ type TaskScheduler struct {
 	// task the recovery policy holds for a human. Abort marks are still
 	// committed; the task runs once Hold releases it.
 	Hold func(Task) bool
+	// Ready can require a live parent binding before dispatch. Abort handlers
+	// are exempt so orphaned owned work can always settle.
+	Ready func(Task) bool
 	// Resolve, when set, supplies definitions of kinds missing from the
 	// registry, read at every use, for example task kinds of registered
 	// extensions. A kind neither knows blocks its tasks; none is dropped.
 	Resolve func(kind string) (TaskDefinition, bool)
 
-	mu     sync.Mutex
-	active map[string]context.CancelFunc
+	mu        sync.Mutex
+	active    map[string]context.CancelFunc
+	suspended map[string]int
 	// aborting marks invocations that already run the abort handler; they
 	// are never cancelled by a later abort mark.
 	aborting map[string]bool
 	done     chan taskResult
 	running  sync.WaitGroup
+	// scanned is the revision Tick inspected. Waiting from a newer snapshot
+	// would lose commits between selection and wait registration.
+	scanned uint64
+	wake    chan struct{}
 }
 
 // lookup resolves a task kind through the registry, then Resolve.
@@ -517,7 +532,7 @@ func (s *TaskScheduler) lookup(kind string) (TaskDefinition, bool) {
 }
 
 func NewTaskScheduler(r *Runtime, registry TaskRegistry) *TaskScheduler {
-	return &TaskScheduler{r: r, registry: registry, now: func() time.Time { return time.Now().UTC() }, active: map[string]context.CancelFunc{}, aborting: map[string]bool{}}
+	return &TaskScheduler{r: r, registry: registry, now: func() time.Time { return time.Now().UTC() }, active: map[string]context.CancelFunc{}, aborting: map[string]bool{}, wake: make(chan struct{}, 1)}
 }
 
 // Tick dispatches every runnable task that is not already running in this
@@ -553,18 +568,19 @@ func (s *TaskScheduler) Tick(ctx context.Context) (int, time.Time, error) {
 		if err := ctx.Err(); err != nil {
 			break
 		}
-		s.mu.Lock()
-		inflight := len(s.active)
-		// Reserve a result slot for each active invocation. Completion can
-		// then publish under mu without blocking on a full channel.
-		full := inflight+len(done) >= cap(done)
-		s.mu.Unlock()
-		if inflight >= workers || full {
-			break
-		}
 		snap, err := s.r.store.Snapshot(ctx)
 		if err != nil {
 			return 0, wake, err
+		}
+		s.mu.Lock()
+		s.scanned = snap.Revision()
+		inflight := s.workerCountLocked()
+		// Reserve a result slot for each active invocation. Completion can
+		// then publish under mu without blocking on a full channel.
+		full := len(s.active)+len(done) >= cap(done)
+		s.mu.Unlock()
+		if inflight >= workers || full {
+			break
 		}
 		runnable, nextWake, err := s.selectRunnable(ctx, snap)
 		if err != nil {
@@ -585,7 +601,7 @@ func (s *TaskScheduler) Tick(ctx context.Context) (int, time.Time, error) {
 		s.mu.Lock()
 		// Recheck at reservation in case another Tick dispatched while
 		// this one was selecting a task.
-		if len(s.active) >= workers || len(s.active)+len(done) >= cap(done) {
+		if s.workerCountLocked() >= workers || len(s.active)+len(done) >= cap(done) {
 			s.mu.Unlock()
 			cancelInv()
 			s.r.claims.Delete(runnable.ID)
@@ -696,14 +712,13 @@ func (s *TaskScheduler) Run(ctx context.Context) error {
 // waitProgress blocks until an invocation finishes, a commit lands, the
 // timer fires, or ctx ends. Finished results stay queued for the next Tick.
 func (s *TaskScheduler) waitProgress(ctx context.Context, wake time.Time) error {
-	snap, err := s.r.store.Snapshot(ctx)
-	if err != nil {
-		return err
-	}
+	s.mu.Lock()
+	revision := s.scanned
+	s.mu.Unlock()
 	waitCtx, cancelWait := context.WithCancel(ctx)
 	defer cancelWait()
 	changed := make(chan error, 1)
-	store, revision := s.r.store, snap.Revision()
+	store := s.r.store
 	go func() { changed <- store.Wait(waitCtx, revision) }()
 	var timer <-chan time.Time
 	if !wake.IsZero() {
@@ -733,6 +748,8 @@ func (s *TaskScheduler) waitProgress(ctx context.Context, wake time.Time) error 
 		done <- res
 		return nil
 	case <-timer:
+		return nil
+	case <-s.wake:
 		return nil
 	case err := <-changed:
 		if err != nil && !errors.Is(err, context.Canceled) {
@@ -787,7 +804,7 @@ func (s *TaskScheduler) selectRunnable(ctx context.Context, snap storage.Snapsho
 		if err := ctx.Err(); err != nil {
 			return Task{}, wake, err
 		}
-		page, err := snap.Page("task/", after, 200)
+		page, err := storage.Page(context.Background(), snap, "task/", after, 200)
 		if err != nil {
 			return Task{}, wake, err
 		}
@@ -806,6 +823,15 @@ func (s *TaskScheduler) selectRunnable(ctx context.Context, snap storage.Snapsho
 			if s.Filter != nil && !s.Filter(snap, t) {
 				continue
 			}
+			if s.FilterContext != nil {
+				keep, err := s.FilterContext(ctx, snap, t)
+				if err != nil {
+					return Task{}, wake, err
+				}
+				if !keep {
+					continue
+				}
+			}
 			s.mu.Lock()
 			_, active := s.active[t.ID]
 			s.mu.Unlock()
@@ -820,6 +846,9 @@ func (s *TaskScheduler) selectRunnable(ctx context.Context, snap storage.Snapsho
 			}
 			if t.Blocked != "" {
 				// Blocked cleanup needs a human (Runtime.RetryCleanup).
+				continue
+			}
+			if !t.AbortRequested && s.Ready != nil && !s.Ready(t) {
 				continue
 			}
 			if s.Hold != nil && s.Hold(t) {
@@ -917,7 +946,7 @@ func childrenSettled(snap storage.Snapshot, id string) (bool, error) {
 			}
 		}
 	}
-	children, err := snap.Page("task-owner/"+id+"/", "", 1000)
+	children, err := storage.Page(context.Background(), snap, "task-owner/"+id+"/", "", 1000)
 	if err != nil {
 		return false, err
 	}
@@ -1016,7 +1045,11 @@ func (s *TaskScheduler) runOnce(ctx context.Context, t Task) error {
 			if dep.State != "terminal" {
 				allTerminal = false
 				if dep.Owner == t.ID && !dep.AbortRequested {
-					pendingOps = append(pendingOps, abortMarks(snap, dep)...)
+					marks, err := abortMarks(snap, dep)
+					if err != nil {
+						return err
+					}
+					pendingOps = append(pendingOps, marks...)
 				}
 			}
 		}
@@ -1056,7 +1089,12 @@ func (s *TaskScheduler) runOnce(ctx context.Context, t Task) error {
 	if err != nil {
 		return err
 	}
-	inv := &taskInvocation{s: s, task: t}
+	slot, _ := ctx.Value(workerSlotKey{}).(string)
+	if slot == "" {
+		slot = t.ID
+		ctx = context.WithValue(ctx, workerSlotKey{}, slot)
+	}
+	inv := &taskInvocation{s: s, task: t, slot: slot}
 	tc := TaskContext{Task: t, Snapshot: snap, Waited: waited, Interrupted: t.Effect == effectStarted, inv: inv}
 	if cleanup {
 		// Compensation after a decided failed or aborted outcome.
@@ -1296,7 +1334,11 @@ func (s *TaskScheduler) applyNext(ctx context.Context, snap storage.Snapshot, t 
 		if id == t.ID || slicesContains(t.Linked, id) {
 			continue
 		}
-		if _, ok := snap.Get(taskKey(id)); !ok && !created[id] {
+		linked, err := exists(snap, taskKey(id))
+		if err != nil {
+			return err
+		}
+		if !linked && !created[id] {
 			return s.fault(ctx, snap, t, "task links a missing task")
 		}
 		t.Linked = append(t.Linked, id)
@@ -1340,7 +1382,7 @@ func (s *TaskScheduler) applyNext(ctx context.Context, snap storage.Snapshot, t 
 			}
 			t.Notices = append(t.Notices, fmt.Sprintf("%s outcome held until owned tasks settle", next.Outcome))
 			t.State, t.WaitPolicy, t.Phase, t.WaitOn = "waiting", "all", "__complete__", nil
-			children, err := snap.Page("task-owner/"+t.ID+"/", "", 1000)
+			children, err := storage.Page(context.Background(), snap, "task-owner/"+t.ID+"/", "", 1000)
 			if err != nil {
 				return err
 			}
@@ -1358,7 +1400,11 @@ func (s *TaskScheduler) applyNext(ctx context.Context, snap storage.Snapshot, t 
 				}
 				t.WaitOn = append(t.WaitOn, id)
 				if next.Outcome != "completed" && !child.AbortRequested {
-					ops = append(ops, abortMarks(snap, child)...)
+					marks, err := abortMarks(snap, child)
+					if err != nil {
+						return err
+					}
+					ops = append(ops, marks...)
 				}
 			}
 			t.Checkpoint, err = json.Marshal(held)
@@ -1531,33 +1577,50 @@ func completeHeld(ctx context.Context, tc TaskContext) (Next, error) {
 
 // abortMarks returns the operations that mark a task and its non-background
 // descendants for abort, bottom-up. Terminal tasks are skipped.
-func abortMarks(snap storage.Snapshot, t Task) []storage.Operation {
+func abortMarks(snap storage.Snapshot, t Task) ([]storage.Operation, error) {
 	var ops []storage.Operation
 	if t.State == "terminal" {
-		return nil
+		return nil, nil
 	}
-	children, _ := snap.Page("task-owner/"+t.ID+"/", "", 1000)
+	children, err := storage.Page(context.Background(), snap, "task-owner/"+t.ID+"/", "", 1000)
+	if err != nil {
+		return nil, err
+	}
 	for _, row := range children {
 		var id string
 		if json.Unmarshal(row.Value, &id) != nil {
 			continue
 		}
 		child, ok, err := read[Task](snap, taskKey(id))
+		if err != nil && !errors.Is(err, storage.ErrCorrupt) {
+			return nil, err
+		}
 		if err != nil || !ok || child.Background || child.AbortRequested {
 			continue
 		}
-		ops = append(ops, abortMarks(snap, child)...)
+		more, err := abortMarks(snap, child)
+		if err != nil {
+			return nil, err
+		}
+		ops = append(ops, more...)
 	}
 	for _, id := range t.Linked {
 		linked, ok, err := read[Task](snap, taskKey(id))
+		if err != nil && !errors.Is(err, storage.ErrCorrupt) {
+			return nil, err
+		}
 		if err != nil || !ok || linked.AbortRequested {
 			continue
 		}
-		ops = append(ops, abortMarks(snap, linked)...)
+		more, err := abortMarks(snap, linked)
+		if err != nil {
+			return nil, err
+		}
+		ops = append(ops, more...)
 	}
 	t.AbortRequested = true
 	t.Revision = snap.Revision() + 1
-	return append(ops, record(taskKey(t.ID), t))
+	return append(ops, record(taskKey(t.ID), t)), nil
 }
 
 // Register adds a definition and the internal completion phase.

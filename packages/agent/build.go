@@ -37,11 +37,14 @@ type Resolved struct {
 	Reasoning   string
 	Temperature *float32
 
-	ToolRegistry core.Registry
-	ToolSummary  []ToolSummary
-	SystemPrompt string
-	MaxSteps     int
-	Sandbox      *tools.Sandbox
+	ToolRegistry           core.Registry
+	ToolSummary            []ToolSummary
+	SystemPrompt           string
+	CompactionPrompt       string
+	CompactionInstructions string
+	CompactionMode         string
+	MaxSteps               int
+	Sandbox                *tools.Sandbox
 
 	// MaxOutput is the resolved model's maximum output-token budget
 	// (from the catalog). Passed to the agent so each turn requests
@@ -68,6 +71,7 @@ type Resolved struct {
 	// Bookkeeping for MergeExtensionTools. Captured at Resolve time
 	// so the system prompt can be rebuilt later without re-running
 	// resolve.
+	continuousCatalog     *continuousCatalog
 	credentialOptional    bool
 	openRouterServerTools bool
 	systemAppend          []string
@@ -90,6 +94,13 @@ func (r Resolved) HasCredential() bool {
 // effect on the second pass (existing names are preserved). Built-in
 // tools always win on conflict.
 func (r *Resolved) MergeExtensionTools(mgr ExtensionToolSource) {
+	// Refresh even when no tools are registered, for example skill-only
+	// bundles or a reload that removed the last extension.
+	var roots []string
+	if source, ok := mgr.(interface{ ReadOnlyRoots() []string }); ok {
+		roots = source.ReadOnlyRoots()
+	}
+	r.Sandbox.SetReadOnlyRoots(roots)
 	if mgr == nil {
 		return
 	}
@@ -170,6 +181,8 @@ func toolSummariesFromRegistry(reg core.Registry, cached map[string]string) []To
 // error or use whatever the user passed.
 func defaultModelForProvider(prov string) string {
 	switch prov {
+	case "anthropic":
+		return provider.DefaultModel.ID
 	case "openai":
 		return "gpt-5"
 	case "openai-codex":
@@ -181,11 +194,13 @@ func defaultModelForProvider(prov string) string {
 	case "deepseek":
 		return "deepseek-v4-pro"
 	case "google":
-		return "gemini-2.5-pro"
+		return "gemini-3.1-flash-lite"
 	case "ollama", provider.LlamaCPPProviderID, provider.LMStudioProviderID:
 		return ""
 	case "moonshotai", "moonshotai-cn":
 		return "kimi-k2.6"
+	case provider.QwenTokenPlanID, provider.QwenTokenPlanCNID, provider.QwenTokenPlanIndividualID, provider.QwenTokenPlanIndividualCNID:
+		return provider.QwenTokenPlanDefaultModel
 	case "cerebras":
 		return "qwen-3-235b-a22b-instruct-2507"
 	case "groq":
@@ -202,6 +217,16 @@ func defaultModelForProvider(prov string) string {
 		return "kimi-k3"
 	case "yolo-auto":
 		return "qwen3.8-flash"
+	case "cheaperinference":
+		return "gpt-5.4-mini"
+	case "opper":
+		return "claude-sonnet-4-6"
+	case "runcrate":
+		return "deepseek-ai/DeepSeek-V4.1-Flash"
+	case "cloudgpu":
+		return "deepseek-v4-flash"
+	case "uberllm":
+		return "deepseek/deepseek-v4-flash"
 	case "mistral":
 		return "mistral-large-latest"
 	case "zai":
@@ -209,7 +234,7 @@ func defaultModelForProvider(prov string) string {
 	case "xiaomi", "xiaomi-token-plan-ams", "xiaomi-token-plan-cn", "xiaomi-token-plan-sgp":
 		return "mimo-v2.5"
 	case "minimax", "minimax-cn":
-		return "MiniMax-M2.7"
+		return "MiniMax-M3.1-Flash"
 	case "fireworks":
 		return "accounts/fireworks/models/kimi-k2p6"
 	case "vercel-ai-gateway":
@@ -242,8 +267,8 @@ func defaultModelForProvider(prov string) string {
 // preferred one has no credentials.
 var knownProviders = []string{
 	"anthropic", "openai", "openai-codex", "openai-responses", "kimi", "deepseek", "google", "ollama", provider.LlamaCPPProviderID, provider.LMStudioProviderID,
-	"moonshotai", "moonshotai-cn",
-	"cerebras", "groq", "xai", "together", "huggingface", "openrouter", "gondola", "yolo-auto",
+	"moonshotai", "moonshotai-cn", provider.QwenTokenPlanID, provider.QwenTokenPlanCNID, provider.QwenTokenPlanIndividualID, provider.QwenTokenPlanIndividualCNID,
+	"cerebras", "groq", "xai", "together", "huggingface", "openrouter", "gondola", "yolo-auto", "cheaperinference", "opper", "runcrate", "cloudgpu", "uberllm",
 	"mistral", "zai",
 	"xiaomi", "xiaomi-token-plan-ams", "xiaomi-token-plan-cn", "xiaomi-token-plan-sgp",
 	"minimax", "minimax-cn",
@@ -370,8 +395,8 @@ func resolve(ctx context.Context, args Args, requireCred, inferenceOnly bool) (R
 	if err := args.CodemodeSettings.Validate(); err != nil {
 		return Resolved{}, err
 	}
-	cfg, _ := LoadConfig()
-	if err := cfg.Codemode.Validate(); err != nil {
+	cfg, err := LoadConfig()
+	if err != nil {
 		return Resolved{}, err
 	}
 
@@ -381,7 +406,13 @@ func resolve(ctx context.Context, args Args, requireCred, inferenceOnly bool) (R
 	// provider and silently downgraded to anthropic.
 	argProvider := canonicalProvider(args.Provider)
 	provName := firstNonEmpty(argProvider, canonicalProvider(cfg.Provider), "anthropic")
+	if err := CheckProviderEnabled(provName); err != nil {
+		return Resolved{}, err
+	}
 	if !isKnownProvider(provName) {
+		if args.skipModelDiscovery {
+			return Resolved{}, fmt.Errorf("unknown provider %q", provName)
+		}
 		// Unknown provider (maybe removed or renamed). Fall back to
 		// the first provider that has credentials, or anthropic.
 		// Custom providers (from models.json) are already accepted
@@ -391,6 +422,9 @@ func resolve(ctx context.Context, args Args, requireCred, inferenceOnly bool) (R
 		// credential in the house belongs to a custom provider would
 		// poison config.json and demand a login on every launch.
 		provName = firstCredentialedProvider()
+		if err := CheckProviderEnabled(provName); err != nil {
+			return Resolved{}, err
+		}
 		// Reset the saved config so this doesn't keep happening.
 		// Only save if we're not in requireCred mode (print/json),
 		// since those modes won't show a login dialog anyway.
@@ -412,7 +446,7 @@ func resolve(ctx context.Context, args Args, requireCred, inferenceOnly bool) (R
 	if keylessCustom {
 		// Explicit keyless configuration takes precedence over CLI, env, and
 		// stored credentials. Never execute a stored API key command.
-	} else if args.inheritedCredential != "" {
+	} else if args.inheritedCredentialResolved || args.inheritedCredential != "" {
 		cred = args.inheritedCredential
 		method = args.inheritedAuthMethod
 		accountID = args.inheritedAccountID
@@ -472,6 +506,11 @@ func resolve(ctx context.Context, args Args, requireCred, inferenceOnly bool) (R
 			if other == provName || other == "ollama" || other == provider.LlamaCPPProviderID || other == provider.LMStudioProviderID {
 				continue
 			}
+			// An endpoint override alone does not opt in to forwarding a Qwen key.
+			qwenKey, _ := provider.QwenTokenPlanEnvKeys(other)
+			if args.BaseURL != "" && qwenKey != "" {
+				continue
+			}
 			if !CredentialAvailable(other) {
 				continue
 			}
@@ -509,11 +548,11 @@ func resolve(ctx context.Context, args Args, requireCred, inferenceOnly bool) (R
 		}
 		model = defaultModelForProvider(provName)
 	}
-	if provName == provider.LMStudioProviderID && LMStudioConfigured() {
+	if !args.skipModelDiscovery && provName == provider.LMStudioProviderID && LMStudioConfigured() {
 		// Restore transient metadata when resuming a local model after restart.
 		_ = RefreshLMStudioModels(ctx)
 	}
-	if isDiscoverableCustomProvider(provName) {
+	if !args.skipModelDiscovery && isDiscoverableCustomProvider(provName) {
 		if _, err := provider.FindModel(provName, model); err != nil {
 			// Same restore for discovery-enabled custom providers. Skipped
 			// when the model is already known to avoid a probe per launch.
@@ -535,6 +574,12 @@ func resolve(ctx context.Context, args Args, requireCred, inferenceOnly bool) (R
 		}
 	}
 	resolvedModel, err := provider.FindModel(provName, model)
+	if err != nil && provName == "xai" {
+		// Discovery is asynchronous. Preserve explicit and saved IDs, leaving
+		// unpublished output limits unset and validation to the API.
+		resolvedModel = provider.UnlistedXAIModel(model)
+		err = nil
+	}
 	if err != nil && (provName == "ollama" || provName == provider.LlamaCPPProviderID || provName == provider.LMStudioProviderID) {
 		// Local providers are intentionally open-catalogue: any model id the
 		// configured server understands is valid, even if it is not cached.
@@ -550,6 +595,56 @@ func resolve(ctx context.Context, args Args, requireCred, inferenceOnly bool) (R
 		if provName == provider.LMStudioProviderID {
 			resolvedModel.ContextWindow = 32768
 			resolvedModel.MaxOutput = 4096
+		}
+		err = nil
+	}
+	// Cheaper Inference uses plain model IDs across multiple labs. Preserve
+	// explicit selections before asynchronous discovery completes, rather than
+	// substituting the seed model. The server validates unknown IDs.
+	if err != nil && provName == "cheaperinference" {
+		resolvedModel = provider.Model{
+			Provider: provName, ID: model, DisplayName: model,
+			ContextWindow: 32768, MaxOutput: 4096, Source: "gateway",
+		}
+		err = nil
+	}
+	// Opper takes bare pool names (claude-sonnet-4-6) and pinned
+	// provider/model IDs. Preserve explicit selections before asynchronous
+	// discovery completes; the gateway validates unknown IDs.
+	if err != nil && provName == "opper" {
+		resolvedModel = provider.Model{
+			Provider: provName, ID: model, DisplayName: model,
+			ContextWindow: 32768, MaxOutput: 4096, Source: "gateway",
+		}
+		err = nil
+	}
+	// Runcrate model IDs are vendor/model. Preserve route-qualified explicit
+	// selections before asynchronous discovery completes; the API validates
+	// unknown IDs. Plain unknown values still fall back to the default.
+	if err != nil && provName == "runcrate" && isGatewayRoutedModelID(model) {
+		resolvedModel = provider.Model{
+			Provider: provName, ID: model, DisplayName: model,
+			ContextWindow: 32768, MaxOutput: 4096, Source: "gateway",
+		}
+		err = nil
+	}
+	// UberLLM model IDs are vendor/model. Preserve route-qualified explicit
+	// selections before asynchronous discovery completes; the API validates
+	// unknown IDs. Plain unknown values still fall back to the default.
+	if err != nil && provName == "uberllm" && isGatewayRoutedModelID(model) {
+		resolvedModel = provider.Model{
+			Provider: provName, ID: model, DisplayName: model,
+			ContextWindow: 32768, MaxOutput: 4096, Source: "gateway",
+		}
+		err = nil
+	}
+	// CloudGPU model IDs are bare names and can match another provider's
+	// catalog entry. Preserve explicit selections before asynchronous
+	// discovery completes; the API validates unknown IDs.
+	if err != nil && provName == "cloudgpu" {
+		resolvedModel = provider.Model{
+			Provider: provName, ID: model, DisplayName: model,
+			ContextWindow: 32768, MaxOutput: 4096, Source: "gateway",
 		}
 		err = nil
 	}
@@ -571,6 +666,12 @@ func resolve(ctx context.Context, args Args, requireCred, inferenceOnly bool) (R
 		// Fall back to the provider-level base URL when the model does
 		// not define its own endpoint.
 		resolvedModel.BaseURL = cfg.BaseURL
+	}
+	if err != nil && args.skipModelDiscovery {
+		// Continuous startup discovers after resolving the connection. Keep
+		// explicit/saved IDs without repairing config or guessing capabilities.
+		resolvedModel = provider.Model{Provider: provName, ID: model, DisplayName: model}
+		err = nil
 	}
 	if err != nil {
 		// The model the user (or persisted config) asked for is no
@@ -644,26 +745,46 @@ func resolve(ctx context.Context, args Args, requireCred, inferenceOnly bool) (R
 	if args.BaseURL == "" && provName == "ollama" {
 		args.BaseURL = "http://localhost:11434"
 	}
-	if args.BaseURL == "" && provName == provider.LMStudioProviderID {
+	if args.BaseURL == "" && args.skipModelDiscovery && (provName == provider.LMStudioProviderID || provName == provider.LlamaCPPProviderID) {
+		// Credential resolution above already executed any selected key command.
+		// Read only endpoint configuration rather than executing it again.
+		var endpointErr error
+		args.BaseURL, endpointErr = continuousLocalBaseURL(provName)
+		if endpointErr != nil {
+			return Resolved{}, endpointErr
+		}
+	}
+	if args.BaseURL == "" && !args.skipModelDiscovery && provName == provider.LMStudioProviderID {
 		root, _, configErr := resolveLMStudioConfig(ctx, apiKeyCommandExecute)
 		if configErr != nil {
 			return Resolved{}, configErr
 		}
-		if root == "" {
-			return Resolved{}, fmt.Errorf("LM Studio requires a server URL registered through /login or an explicit --base-url")
+		if root != "" {
+			args.BaseURL = root + "/v1"
 		}
-		args.BaseURL = root + "/v1"
 	}
-	if args.BaseURL == "" && provName == provider.LlamaCPPProviderID {
+	if args.BaseURL == "" && !args.skipModelDiscovery && provName == provider.LlamaCPPProviderID {
 		managementURL, _, configErr := resolveLlamaCPPConfig(ctx, apiKeyCommandExecute)
 		if configErr != nil {
 			return Resolved{}, configErr
 		}
-		var baseErr error
-		args.BaseURL, baseErr = provider.LlamaCPPInferenceURL(managementURL)
-		if baseErr != nil {
-			return Resolved{}, baseErr
+		if managementURL != "" {
+			var baseErr error
+			args.BaseURL, baseErr = provider.LlamaCPPInferenceURL(managementURL)
+			if baseErr != nil {
+				return Resolved{}, baseErr
+			}
 		}
+	}
+	if args.BaseURL == "" && (provName == provider.LlamaCPPProviderID || provName == provider.LMStudioProviderID) {
+		endpointErr := fmt.Errorf("%s requires a server URL registered through /login or an explicit --base-url", provName)
+		if requireCred || inferenceOnly {
+			return Resolved{}, endpointErr
+		}
+		// Keep interactive startup available after logout, but never build
+		// a local client without an endpoint, even with an explicit API key.
+		cred, method, accountID = "", "", ""
+		credErr = endpointErr
 	}
 
 	// Insecure TLS is intentionally scoped to explicit custom endpoints.
@@ -717,6 +838,14 @@ func resolve(ctx context.Context, args Args, requireCred, inferenceOnly bool) (R
 		}, nil
 	}
 
+	if cfg.CompactionMode != "" && cfg.CompactionMode != "side" && cfg.CompactionMode != "in_place" {
+		return Resolved{}, fmt.Errorf("invalid compaction_mode %q: expected side or in_place", cfg.CompactionMode)
+	}
+	compactionPrompt, compactionInstructions, err := resolveCompactionInstructions(ZotHome(), args.AppendCompactionPrompt)
+	if err != nil {
+		return Resolved{}, err
+	}
+
 	sandbox := tools.NewSandbox(args.CWD)
 	if cfg.JailByDefault != nil && *cfg.JailByDefault {
 		sandbox.Lock()
@@ -761,7 +890,7 @@ func resolve(ctx context.Context, args Args, requireCred, inferenceOnly bool) (R
 			}
 		}
 		var errs []error
-		discovered, errs = skills.DiscoverSources(sources, true)
+		discovered, errs = skills.DiscoverSourcesExcluding(sources, true, resolveSkillExcludes(cfg.SkillExclude, args.CWD, homeDir))
 		for _, err := range errs {
 			skillDiagnostics = append(skillDiagnostics, err.Error())
 		}
@@ -822,31 +951,34 @@ func resolve(ctx context.Context, args Args, requireCred, inferenceOnly bool) (R
 	}
 
 	return Resolved{
-		Provider:              provName,
-		Model:                 model,
-		Credential:            cred,
-		AuthMethod:            method,
-		AccountID:             accountID,
-		BaseURL:               args.BaseURL,
-		InsecureTLS:           insecureTLS,
-		CWD:                   args.CWD,
-		Reasoning:             reasoning,
-		Temperature:           temperature,
-		ToolRegistry:          reg,
-		ToolSummary:           summaries,
-		SystemPrompt:          sys,
-		MaxSteps:              max,
-		MaxOutput:             resolvedModel.MaxOutput,
-		Sandbox:               sandbox,
-		SkillTool:             skillTool,
-		SkillDiagnostics:      skillDiagnostics,
-		ContextFiles:          contextFiles,
-		credentialOptional:    credentialOptional,
-		openRouterServerTools: !args.NoTools && OpenRouterServerToolsEnabled(),
-		systemAppend:          append_,
-		systemCustom:          custom,
-		systemCustomSet:       customSet,
-		toolDescriptions:      descMapFromSummaries(summaries),
+		Provider:               provName,
+		Model:                  model,
+		Credential:             cred,
+		AuthMethod:             method,
+		AccountID:              accountID,
+		BaseURL:                args.BaseURL,
+		InsecureTLS:            insecureTLS,
+		CWD:                    args.CWD,
+		Reasoning:              reasoning,
+		Temperature:            temperature,
+		ToolRegistry:           reg,
+		ToolSummary:            summaries,
+		SystemPrompt:           sys,
+		CompactionPrompt:       compactionPrompt,
+		CompactionInstructions: compactionInstructions,
+		CompactionMode:         cfg.CompactionMode,
+		MaxSteps:               max,
+		MaxOutput:              resolvedModel.MaxOutput,
+		Sandbox:                sandbox,
+		SkillTool:              skillTool,
+		SkillDiagnostics:       skillDiagnostics,
+		ContextFiles:           contextFiles,
+		credentialOptional:     credentialOptional,
+		openRouterServerTools:  !args.NoTools && OpenRouterServerToolsEnabled(),
+		systemAppend:           append_,
+		systemCustom:           custom,
+		systemCustomSet:        customSet,
+		toolDescriptions:       descMapFromSummaries(summaries),
 	}, nil
 }
 
@@ -983,6 +1115,8 @@ func (r Resolved) NewClient() provider.Client {
 		return wrap(provider.NewMoonshot(r.Credential, r.BaseURL))
 	case "moonshotai-cn":
 		return wrap(provider.NewMoonshotCN(r.Credential, r.BaseURL))
+	case provider.QwenTokenPlanID, provider.QwenTokenPlanCNID, provider.QwenTokenPlanIndividualID, provider.QwenTokenPlanIndividualCNID:
+		return wrap(provider.NewQwenTokenPlan(r.Provider, r.Credential, r.BaseURL))
 	case "deepseek":
 		return wrap(provider.NewDeepSeek(r.Credential, r.BaseURL))
 	case "openai":
@@ -1021,6 +1155,16 @@ func (r Resolved) NewClient() provider.Client {
 		return wrap(provider.NewGondola(r.Credential, r.BaseURL))
 	case "yolo-auto":
 		return wrap(provider.NewYoloAuto(r.Credential, r.BaseURL))
+	case "cheaperinference":
+		return wrap(provider.NewCheaperInference(r.Credential, r.BaseURL))
+	case "opper":
+		return wrap(provider.NewOpper(r.Credential, r.BaseURL))
+	case "runcrate":
+		return wrap(provider.NewRuncrate(r.Credential, r.BaseURL))
+	case "cloudgpu":
+		return wrap(provider.NewCloudGPU(r.Credential, r.BaseURL))
+	case "uberllm":
+		return wrap(provider.NewUberLLM(r.Credential, r.BaseURL))
 	case "zai":
 		return wrap(provider.NewZAI(r.Credential, r.BaseURL))
 	case "xiaomi":
@@ -1065,6 +1209,8 @@ func (r Resolved) NewClient() provider.Client {
 				return wrap(provider.NewOpenAIResponsesNamed(r.Credential, r.BaseURL, r.Provider))
 			case "anthropic":
 				return wrap(provider.NewAnthropicCompat(r.Provider, r.Credential, r.BaseURL))
+			case "google":
+				return wrap(provider.NewGeminiNamed(r.Provider, r.Credential, r.BaseURL))
 			default: // "openai"
 				return wrap(provider.NewOpenAICompat(r.Provider, r.Credential, r.BaseURL, ""))
 			}
@@ -1166,6 +1312,9 @@ func (r Resolved) NewAgent() *core.Agent {
 	a.MaxTokens = r.MaxOutput
 	a.Reasoning = r.Reasoning
 	a.Temperature = r.Temperature
+	a.CompactionPrompt = r.CompactionPrompt
+	a.CompactionInstructions = r.CompactionInstructions
+	a.CompactionMode = r.CompactionMode
 	if hasOpenRouterServerTools(r.ToolRegistry) {
 		a.MaxToolCalls = openRouterServerToolCallLimit()
 	}
@@ -1221,8 +1370,15 @@ func withOpenRouterServerTools(reg core.Registry) core.Registry {
 
 func buildConfiguredToolRegistry(args Args, cwd string, sandbox *tools.Sandbox, cfg Config, goos string) core.Registry {
 	reg := buildToolRegistry(args, cwd, sandbox)
+	if bash, ok := reg["bash"].(*tools.BashTool); ok {
+		bash.Shell = append([]string(nil), cfg.Shell...)
+		bash.TimeoutSeconds = cfg.ShellTimeoutSeconds
+	}
 	if goos == "windows" && !args.NoTools && len(args.Tools) == 0 && cfg.PowerShellEnabled != nil && *cfg.PowerShellEnabled {
 		reg["powershell"] = &tools.PowerShellTool{CWD: cwd, Sandbox: sandbox}
+	}
+	if powershell, ok := reg["powershell"].(*tools.PowerShellTool); ok {
+		powershell.TimeoutSeconds = cfg.ShellTimeoutSeconds
 	}
 	settings := cfg.Codemode
 	if args.CodemodeSettings != nil {
@@ -1250,7 +1406,7 @@ func buildToolRegistry(args Args, cwd string, sandbox *tools.Sandbox) core.Regis
 		"read":  &tools.ReadTool{CWD: cwd, Sandbox: sandbox},
 		"write": &tools.WriteTool{CWD: cwd, Sandbox: sandbox},
 		"edit":  &tools.EditTool{CWD: cwd, Sandbox: sandbox},
-		"bash":  &tools.BashTool{CWD: cwd, Sandbox: sandbox},
+		"bash":  &tools.BashTool{CWD: cwd, Sandbox: sandbox, StartupFile: filepath.Join(ZotHome(), ".bashrc")},
 		"glob":  &tools.GlobTool{CWD: cwd, Sandbox: sandbox},
 	}
 	reg := core.Registry{}
@@ -1282,7 +1438,11 @@ func toolSummaries(reg core.Registry, args Args) []ToolSummary {
 	var out []ToolSummary
 	for _, name := range order {
 		if t, ok := reg[name]; ok {
-			out = append(out, ToolSummary{Name: t.Name(), Description: t.Description()})
+			summary := ToolSummary{Name: t.Name(), Description: t.Description()}
+			if bash, ok := t.(*tools.BashTool); ok {
+				summary.ConfiguredShell = len(bash.Shell) > 0
+			}
+			out = append(out, summary)
 		}
 	}
 	return out
@@ -1322,8 +1482,8 @@ func kimiCodeHeaders() map[string]string {
 	}
 }
 
-func envVarName(provider string) string {
-	switch provider {
+func envVarName(providerID string) string {
+	switch providerID {
 	case "openai", "openai-codex", "openai-responses":
 		return "OPENAI"
 	case "kimi":
@@ -1338,6 +1498,9 @@ func envVarName(provider string) string {
 		return "LLAMA"
 	case "moonshotai", "moonshotai-cn":
 		return "MOONSHOT"
+	case provider.QwenTokenPlanID, provider.QwenTokenPlanCNID, provider.QwenTokenPlanIndividualID, provider.QwenTokenPlanIndividualCNID:
+		key, _ := provider.QwenTokenPlanEnvKeys(providerID)
+		return strings.TrimSuffix(key, "_API_KEY")
 	case "groq":
 		return "GROQ"
 	case "xai":
@@ -1354,6 +1517,16 @@ func envVarName(provider string) string {
 		return "GONDOLA"
 	case "yolo-auto":
 		return "YOLO_AUTO"
+	case "cheaperinference":
+		return "CHEAPER_INFERENCE"
+	case "opper":
+		return "OPPER"
+	case "runcrate":
+		return "RUNCRATE"
+	case "cloudgpu":
+		return "CLOUDGPU"
+	case "uberllm":
+		return "UBERLLM"
 	case "mistral":
 		return "MISTRAL"
 	case "zai":
@@ -1390,6 +1563,6 @@ func envVarName(provider string) string {
 		// Custom providers follow the {NAME}_API_KEY convention used by
 		// resolveCredentialFull's generic env fallback, so the error names
 		// the variable the user can actually set (e.g. "AAA_API_KEY").
-		return normalizeCustomProviderEnvVar(provider)
+		return normalizeCustomProviderEnvVar(providerID)
 	}
 }
